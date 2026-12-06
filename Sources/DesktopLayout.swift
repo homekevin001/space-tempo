@@ -1,0 +1,115 @@
+import ApplicationServices
+import CoreGraphics
+import Foundation
+
+struct WorkspaceDisplay {
+    let identifier: String
+    let ordinarySpaces: Set<UInt64>
+}
+
+struct WorkspaceRoute: Equatable {
+    let display: String
+    let origin: UInt64
+    let destination: UInt64
+    let width: Double
+}
+
+struct DesktopLayout {
+    let bounds: CGRect
+    let index: Int
+    let spaceIDs: [UInt64]
+    let refreshRate: Double
+    var workspace: WorkspaceDisplay? = nil
+
+    var count: Int { spaceIDs.count }
+
+    func neighbor(for progress: Double) -> UInt64? {
+        guard progress.isFinite, progress != 0 else { return nil }
+        let neighbor = index + (progress > 0 ? 1 : -1)
+        return spaceIDs.indices.contains(neighbor) ? spaceIDs[neighbor] : nil
+    }
+
+    func route(direction: Int) -> WorkspaceRoute? {
+        guard let workspace, spaceIDs.indices.contains(index),
+              let destination = neighbor(for: Double(direction)) else { return nil }
+        let origin = spaceIDs[index]
+        guard workspace.ordinarySpaces.contains(origin), workspace.ordinarySpaces.contains(destination),
+              bounds.width.isFinite, bounds.width > 0 else { return nil }
+        return WorkspaceRoute(display: workspace.identifier, origin: origin, destination: destination,
+                              width: Double(bounds.width) * Double(direction))
+    }
+}
+
+final class DesktopLayoutReader {
+    private let queue = DispatchQueue(label: "space-tempo.desktop-layout", qos: .userInitiated)
+    private lazy var source = SpaceInventory()
+
+    func read(at point: CGPoint, completion: @escaping (DesktopLayout?) -> Void) {
+        queue.async { [self] in
+            let layout = source?.read(at: point)
+            DispatchQueue.main.async { completion(layout) }
+        }
+    }
+}
+
+final class SpaceInventory {
+    typealias Connection = @convention(c) () -> UInt32
+    typealias CopySpaces = @convention(c) (UInt32) -> Unmanaged<CFArray>?
+    private let library: UnsafeMutableRawPointer
+    private let connection: Connection
+    private let copySpaces: CopySpaces
+
+    init?() {
+        guard let library = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY | RTLD_LOCAL) else { return nil }
+        guard let connection = dlsym(library, "SLSMainConnectionID"),
+              let copy = dlsym(library, "SLSCopyManagedDisplaySpaces") else {
+            dlclose(library)
+            return nil
+        }
+        self.library = library
+        self.connection = unsafeBitCast(connection, to: Connection.self)
+        self.copySpaces = unsafeBitCast(copy, to: CopySpaces.self)
+    }
+
+    deinit { dlclose(library) }
+
+    private func displayRecords() -> [[String: Any]]? {
+        copySpaces(connection())?.takeRetainedValue() as? [[String: Any]]
+    }
+
+    func currentSpace(on identifier: String) -> UInt64? {
+        let display = displayRecords()?.first { ($0["Display Identifier"] as? String) == identifier }
+        return (display?["Current Space"] as? [String: Any])?["id64"]
+            .flatMap { ($0 as? NSNumber)?.uint64Value }
+    }
+
+    func read(at point: CGPoint) -> DesktopLayout? {
+        var display = CGDirectDisplayID()
+        var matches: UInt32 = 0
+        guard CGGetDisplaysWithPoint(point, 1, &display, &matches) == .success, matches == 1,
+              CGDisplayIsActive(display) != 0, CGDisplayIsInMirrorSet(display) == 0,
+              let uuid = CGDisplayCreateUUIDFromDisplayID(display)?.takeRetainedValue(),
+              let key = CFUUIDCreateString(nil, uuid) as String?,
+              let displays = displayRecords()
+        else { return nil }
+
+        let record = displays.first { ($0["Display Identifier"] as? String) == key }
+        let primary = display == CGMainDisplayID() && displays.count == 1 ? displays.first : nil
+        guard let record = record ?? primary,
+              let current = (record["Current Space"] as? [String: Any])?["id64"] as? NSNumber,
+              let spaces = record["Spaces"] as? [[String: Any]], spaces.count >= 2
+        else { return nil }
+        let ids = spaces.compactMap { ($0["id64"] as? NSNumber)?.uint64Value }
+        guard ids.count == spaces.count, Set(ids).count == ids.count,
+              let index = ids.firstIndex(of: current.uint64Value) else { return nil }
+        let refreshRate = CGDisplayCopyDisplayMode(display)?.refreshRate ?? 0
+        let ordinarySpaces = Set(zip(spaces, ids).compactMap { space, id in
+            (space["type"] as? NSNumber)?.intValue == 0 ? id : nil
+        })
+        let workspace = (record["Display Identifier"] as? String).map {
+            WorkspaceDisplay(identifier: $0, ordinarySpaces: ordinarySpaces)
+        }
+        return DesktopLayout(bounds: CGDisplayBounds(display), index: index,
+                             spaceIDs: ids, refreshRate: refreshRate, workspace: workspace)
+    }
+}

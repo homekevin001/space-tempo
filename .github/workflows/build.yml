@@ -1,0 +1,43 @@
+name: Build and verify
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: xcode-27
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Verify profiles and routing
+        run: |
+          sdk="$(xcrun --sdk macosx --show-sdk-path)"
+          xcrun --sdk macosx --show-sdk-version
+          xcrun clang -fobjc-arc -O2 -isysroot "$sdk" \
+            -c Sources/WorkspaceBridge.m -o "$RUNNER_TEMP/WorkspaceBridge.o"
+          xcrun swiftc -swift-version 5 -O -parse-as-library \
+            -import-objc-header Sources/WorkspaceBridge.h \
+            Sources/ReleaseProfile.swift Sources/ReleaseCalibration.swift Sources/ReleaseTiming.swift \
+            Sources/DockSwipe.swift Sources/DesktopLayout.swift Sources/WorkspaceMotion.swift Sources/SwipeTap.swift \
+            Tools/Verify.swift "$RUNNER_TEMP/WorkspaceBridge.o" -o "$RUNNER_TEMP/verify"
+          "$RUNNER_TEMP/verify" --profiles-only
+
+      - name: Build for Apple silicon
+        run: bash build.sh "$RUNNER_TEMP/Space Tempo.zip"
+
+      - name: Upload the development build
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v7
+        with:
+          name: space-tempo-macos
+          path: ${{ runner.temp }}/Space Tempo.zip
+          if-no-files-found: error

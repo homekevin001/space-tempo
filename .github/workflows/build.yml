@@ -5,6 +5,8 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  release:
+    types: [published]
 
 permissions:
   contents: read
@@ -41,3 +43,23 @@ jobs:
           name: space-tempo-macos
           path: ${{ runner.temp }}/Space Tempo.zip
           if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'release'
+    needs: macos
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: space-tempo-macos
+          path: ${{ runner.temp }}/space-tempo
+      - name: Attach the Apple silicon app
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          archive="$RUNNER_TEMP/space-tempo/Space-Tempo-Apple-Silicon.zip"
+          mv "$RUNNER_TEMP/space-tempo/Space Tempo.zip" "$archive"
+          gh release upload "$RELEASE_TAG" "$archive" --repo "$GITHUB_REPOSITORY"

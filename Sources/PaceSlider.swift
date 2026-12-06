@@ -57,11 +57,20 @@ final class PaceSliderControl: NSView {
         let inset = ceil(max(first.width, last.width) / 2)
         let barHeight = max(22, ceil(slider.intrinsicContentSize.height))
         slider.frame = NSRect(x: inset, y: 0, width: max(1, bounds.width - 2 * inset), height: barHeight)
+        let measuringCell = slider.cell?.copy() as? NSSliderCell
+        measuringCell?.controlView = slider
 
         for (index, button) in presets.enumerated() {
-            let tick = slider.convert(slider.rectOfTickMark(at: index), to: self)
+            measuringCell?.doubleValue = slider.tickMarkValue(at: index)
+            let alignmentRect: NSRect
+            if let knob = measuringCell?.knobRect(flipped: slider.isFlipped), knob.width > 0 {
+                alignmentRect = knob
+            } else {
+                alignmentRect = slider.rectOfTickMark(at: index)
+            }
+            let center = slider.convert(NSPoint(x: alignmentRect.midX, y: 0), to: self).x
             let size = sizes[index]
-            button.frame = NSRect(x: tick.midX - size.width / 2, y: barHeight + 2,
+            button.frame = NSRect(x: center - size.width / 2, y: barHeight + 2,
                                   width: size.width, height: size.height)
         }
     }

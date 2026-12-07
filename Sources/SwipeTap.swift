@@ -3,9 +3,14 @@ import ApplicationServices
 import CoreGraphics
 
 final class SwipeTap {
+    private enum NativeRoute: Equatable {
+        case fallback, edge, continuingEdge
+    }
+
     private struct NativeTracking {
         let sender: UInt64
         let started: UInt64
+        let route: NativeRoute
         var layout: DesktopLayout?
         var sawMotion = false
     }
@@ -13,11 +18,12 @@ final class SwipeTap {
     private struct WorkspaceGesture {
         let sender: UInt64
         let began: CGEvent
-        let layout: DesktopLayout
-        let pacing: WorkspacePacing?
+        var layout: DesktopLayout
+        var pacing: WorkspacePacing?
         let accelerateReturn: Bool
+        var followsRelease: Bool
+        var interruption: WorkspaceAnimator.Interruption?
         var ownsMotion = false
-        var hitEdge = false
         var direction: Int?
     }
 
@@ -29,6 +35,7 @@ final class SwipeTap {
         return animator
     }()
     private var tracking: NativeTracking?
+    private var nativeHandoff: (bounds: CGRect, expires: TimeInterval)?
     private var gesture: WorkspaceGesture?
     private var deferredEvents: [CGEvent] = []
     private var deferredGestureSender: UInt64?
@@ -110,6 +117,7 @@ final class SwipeTap {
 
     func invalidateTracking() {
         tracking = nil
+        nativeHandoff = nil
         abandonGesture()
         if let deferredGestureSender { abandonedSender = deferredGestureSender }
         deferredGestureSender = nil
@@ -118,8 +126,8 @@ final class SwipeTap {
     }
 
     func activeSpaceDidChange() {
-        tracking = nil
-        if workspaceAvailable, animator.activeSpaceDidChange() { abandonGesture() }
+        if tracking?.route == .fallback { tracking = nil }
+        if workspaceAvailable, animator.activeSpaceDidChange(), gesture?.ownsMotion == true { abandonGesture() }
     }
 
     deinit { stop() }
@@ -151,20 +159,26 @@ final class SwipeTap {
         }
         guard let swipe = DockSwipe(event) else { return original }
         if swipe.phase == .began {
+            let continuesEdge = nativeOwnsInput(at: event.location)
             tracking = nil
             abandonGesture()
             abandonedSender = nil
             if workspaceAvailable, !shouldTryWorkspace { animator.reset() }
             guard let payload = swipe.payload() else { return original }
-            if shouldTryWorkspace, !prepareWorkspace(for: event, sender: payload.sender) { return nil }
-            if shouldTryWorkspace,
-               let layout = inventory?.read(at: event.location),
-               layout.route(direction: -1) != nil || layout.route(direction: 1) != nil,
-               let began = event.copy() {
-                let pacing = WorkspacePacing(settings: settings, refreshRate: layout.refreshRate)
-                if pacing != nil || layout.isAtEdge {
+            if shouldTryWorkspace {
+                let layout = inventory?.read(at: event.location)
+                if continuesEdge {
+                    beginNative(event, sender: payload.sender, layout: layout, route: .continuingEdge)
+                    return original
+                }
+                let followsRelease = deferredEvents.isEmpty && animator.isReleasing
+                if !followsRelease, !prepareWorkspace(for: event, sender: payload.sender) { return nil }
+                if let layout, let began = event.copy(),
+                   followsRelease || layout.route(direction: -1) != nil || layout.route(direction: 1) != nil,
+                   let pacing = WorkspacePacing(settings: settings, refreshRate: layout.refreshRate) {
                     gesture = WorkspaceGesture(sender: payload.sender, began: began, layout: layout,
-                                               pacing: pacing, accelerateReturn: settings.accelerateCancel)
+                                               pacing: pacing, accelerateReturn: settings.accelerateCancel,
+                                               followsRelease: followsRelease)
                     let deadline = Timer(timeInterval: 15, repeats: false) { [weak self] _ in
                         self?.invalidateTracking()
                     }
@@ -172,6 +186,9 @@ final class SwipeTap {
                     RunLoop.main.add(deadline, forMode: .common)
                     return nil
                 }
+                if followsRelease, !prepareWorkspace(for: event, sender: payload.sender) { return nil }
+                beginNative(event, sender: payload.sender, layout: layout)
+                return original
             }
             beginNative(event, sender: payload.sender)
             return original
@@ -237,8 +254,24 @@ final class SwipeTap {
         guard shouldTryWorkspace else { return false }
         let direction = Int(tempoSpaceShortcutDirection(event))
         guard direction != 0 else { return false }
+        if nativeOwnsInput(at: event.location) {
+            if let bounds = nativeHandoff?.bounds, bounds.contains(event.location) { keepNativeHandoff(in: bounds) }
+            return false
+        }
         if animator.isSettling, event.getIntegerValueField(.keyboardEventAutorepeat) != 0 { return true }
         abandonGesture()
+        if deferredEvents.isEmpty, animator.isReleasing,
+           let layout = inventory?.read(at: event.location),
+           let pacing = WorkspacePacing(settings: settings, refreshRate: layout.refreshRate, keyboard: true),
+           let interruption = animator.interrupt(in: layout, direction: direction) {
+            animator.settle(speed: 0, committing: !interruption.wasCommitting, pacing: pacing,
+                            accelerateReturn: false, usingReturnTiming: false)
+            return true
+        }
+        if animator.isReleasing {
+            deferEvent(event)
+            return true
+        }
         guard prepareWorkspace(for: event) else { return true }
         guard let layout = inventory?.read(at: event.location),
               let pacing = WorkspacePacing(settings: settings, refreshRate: layout.refreshRate, keyboard: true),
@@ -248,15 +281,48 @@ final class SwipeTap {
         return true
     }
 
-    private func handleWorkspaceSwipe(_ swipe: DockSwipe, gesture: WorkspaceGesture,
+    private func handleWorkspaceSwipe(_ swipe: DockSwipe, gesture buffered: WorkspaceGesture,
                                       proxy: CGEventTapProxy?) -> CGEvent? {
         let original = swipe.event
+        var gesture = buffered
         guard swipe.payload()?.sender == gesture.sender else { return original }
+        if gesture.followsRelease {
+            if swipe.phase == .changed && swipe.progress == 0 { return nil }
+            let layout = inventory?.read(at: gesture.began.location)
+            let pacing = layout.flatMap { WorkspacePacing(settings: settings, refreshRate: $0.refreshRate) }
+            if let layout, pacing != nil, swipe.phase == .changed,
+               let interruption = animator.interrupt(in: layout, direction: swipe.progress > 0 ? 1 : -1) {
+                gesture.interruption = interruption
+                gesture.ownsMotion = true
+                gesture.direction = swipe.progress > 0 ? 1 : -1
+            } else if animator.isSettling {
+                stopBuffering()
+                deferEvent(gesture.began)
+                deferEvent(original)
+                if swipe.phase == .changed { deferredGestureSender = gesture.sender }
+                return nil
+            }
+            guard let layout else {
+                replayBegin(gesture, proxy: proxy, layout: nil)
+                return handleNativeSwipe(swipe)
+            }
+            gesture.layout = layout
+            gesture.pacing = pacing
+            gesture.followsRelease = false
+            self.gesture = gesture
+        }
         let pastEdge = gesture.layout.isPastEdge(swipe.progress)
         if swipe.phase == .changed {
-            guard swipe.progress != 0, !pastEdge else {
-                // Keep the gesture available in case the user's fingers turn back toward a desktop.
-                if pastEdge { self.gesture?.hitEdge = true }
+            if let interruption = gesture.interruption {
+                _ = animator.drag(interruption.route, to: interruption.position(for: swipe.progress))
+                return nil
+            }
+            if pastEdge {
+                if gesture.ownsMotion { animator.reset() }
+                replayBegin(gesture, proxy: proxy, layout: gesture.layout, route: .edge)
+                return handleNativeSwipe(swipe)
+            }
+            guard swipe.progress != 0 else {
                 if gesture.ownsMotion {
                     animator.reset()
                     self.gesture?.direction = nil
@@ -275,30 +341,32 @@ final class SwipeTap {
                 self.gesture?.direction = nil
                 return nil
             }
-            replayBegin(gesture, proxy: proxy)
+            replayBegin(gesture, proxy: proxy, layout: gesture.layout)
             return handleNativeSwipe(swipe)
         }
 
         stopBuffering()
-        if !gesture.ownsMotion, !gesture.hitEdge, !pastEdge {
-            replayBegin(gesture, proxy: proxy)
+        if !gesture.ownsMotion {
+            replayBegin(gesture, proxy: proxy, layout: gesture.layout, route: pastEdge ? .edge : .fallback)
             return handleNativeSwipe(swipe)
         }
         if let direction = gesture.direction, let pacing = gesture.pacing {
             let signedProgress = swipe.progress * Double(direction)
             let rawSpeed = swipe.velocity.isFinite ? swipe.velocity * Double(direction) : 0
-            let committing = swipe.phase == .ended && signedProgress > 0 &&
+            let completes = swipe.phase == .ended && signedProgress > 0 &&
                 (signedProgress >= 0.33 || signedProgress + 0.036 * max(0, rawSpeed) >= 0.35)
-            animator.settle(speed: 0.94 * max(0, committing ? rawSpeed : -rawSpeed),
-                            committing: committing, pacing: pacing, accelerateReturn: gesture.accelerateReturn)
+            let committing = gesture.interruption.map { completes != $0.wasCommitting } ?? completes
+            animator.settle(speed: 0.94 * max(0, completes ? rawSpeed : -rawSpeed), committing: committing,
+                            pacing: pacing, accelerateReturn: gesture.accelerateReturn, usingReturnTiming: !completes)
         }
         swipe.closeWithoutMotion()
         return original
     }
 
-    private func replayBegin(_ gesture: WorkspaceGesture, proxy: CGEventTapProxy?) {
+    private func replayBegin(_ gesture: WorkspaceGesture, proxy: CGEventTapProxy?, layout: DesktopLayout?,
+                             route: NativeRoute = .fallback) {
         stopBuffering()
-        beginNative(gesture.began, sender: gesture.sender, layout: gesture.layout)
+        beginNative(gesture.began, sender: gesture.sender, layout: layout, route: route)
         if let proxy {
             gesture.began.tapPostEvent(proxy)
         } else {
@@ -307,7 +375,10 @@ final class SwipeTap {
     }
 
     private func abandonGesture() {
-        if let gesture { abandonedSender = gesture.sender }
+        if let gesture {
+            abandonedSender = gesture.sender
+            if gesture.ownsMotion { animator.reset() }
+        }
         stopBuffering()
     }
 
@@ -317,9 +388,21 @@ final class SwipeTap {
         gesture = nil
     }
 
-    private func beginNative(_ event: CGEvent, sender: UInt64, layout: DesktopLayout? = nil) {
+    private func nativeOwnsInput(at point: CGPoint) -> Bool {
+        if let tracking, tracking.route != .fallback, tracking.layout?.bounds.contains(point) == true { return true }
+        guard let nativeHandoff, ProcessInfo.processInfo.systemUptime < nativeHandoff.expires else { return false }
+        return nativeHandoff.bounds.contains(point)
+    }
+
+    private func keepNativeHandoff(in bounds: CGRect) {
+        // Dock can still be animating after the physical gesture ends.
+        nativeHandoff = (bounds, ProcessInfo.processInfo.systemUptime + 1)
+    }
+
+    private func beginNative(_ event: CGEvent, sender: UInt64, layout: DesktopLayout? = nil,
+                             route: NativeRoute = .fallback) {
         let timestamp = event.timestamp
-        tracking = NativeTracking(sender: sender, started: timestamp, layout: layout)
+        tracking = NativeTracking(sender: sender, started: timestamp, route: route, layout: layout)
         if layout == nil {
             desktops.read(at: event.location) { [weak self] layout in
                 guard let self, self.tracking?.started == timestamp else { return }
@@ -343,7 +426,10 @@ final class SwipeTap {
         case .ended, .cancelled:
             guard let tracking, let payload = swipe.payload(), payload.sender == tracking.sender else { return original }
             self.tracking = nil
-            guard tracking.sawMotion, let layout = tracking.layout,
+            if tracking.route != .fallback, let layout = tracking.layout {
+                keepNativeHandoff(in: layout.bounds)
+            }
+            guard tracking.route != .edge, tracking.sawMotion, let layout = tracking.layout,
                   event.timestamp > tracking.started, event.timestamp - tracking.started <= 10_000_000_000,
                   layout.bounds.contains(event.location), layout.neighbor(for: swipe.progress) != nil,
                   settings.usesLegacyProfile ||

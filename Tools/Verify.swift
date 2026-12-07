@@ -245,6 +245,35 @@ struct Verify {
         require(operations.filter { $0 == .show(1, false) }.count == 1,
                 "an acknowledgement received during selection only hides the origin once")
         selectionObserver = nil
+
+        let layout = DesktopLayout(bounds: CGRect(x: 0, y: 0, width: 100, height: 100), index: 0,
+                                   spaceIDs: [1, 2], refreshRate: 120,
+                                   workspace: WorkspaceDisplay(identifier: "Main", ordinarySpaces: [1, 2]))
+        current = route.origin
+        operations.removeAll()
+        require(animator.drag(route, to: 0.5), "a desktop can start a transition for a quick reversal")
+        animator.settle(speed: 2, committing: true, pacing: pacing, accelerateReturn: true)
+        let beforeReversal = operations
+        require(animator.interrupt(in: layout, direction: 1) == nil, "same-direction input cannot reverse an active release")
+        guard let reversal = animator.interrupt(in: layout, direction: -1) else {
+            fatalError("opposite input must take over an active release")
+        }
+        require(reversal.wasCommitting && reversal.position > 0.5 && reversal.position < 1,
+                "the next input starts at the visible position in the previous release")
+        require(operations == beforeReversal && !animator.isSettling,
+                "taking over the release issues no transform, hide or selection")
+        require(reversal.position(for: -0.01) < reversal.position, "the first reverse movement has no second drag threshold")
+        require(animator.drag(reversal.route, to: reversal.position(for: -0.2)) &&
+                operations.count == beforeReversal.count + 2 &&
+                !operations.contains(.select(2)), "an opposite drag moves the existing pair")
+        animator.settle(speed: 1, committing: false, pacing: pacing, accelerateReturn: true, usingReturnTiming: false)
+        guard let secondReversal = animator.interrupt(in: layout, direction: 1) else {
+            fatalError("an animation returning to the origin can be interrupted too")
+        }
+        require(!secondReversal.wasCommitting && secondReversal.position > 0 &&
+                secondReversal.position < reversal.position && !operations.contains(.select(2)),
+                "a second reversal retains the current position without committing the previous direction")
+        animator.reset()
     }
 
     private static func verifyReleasePace() {

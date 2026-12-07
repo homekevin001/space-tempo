@@ -145,6 +145,17 @@ struct WorkspaceRelease {
 }
 
 final class WorkspaceAnimator {
+    struct Interruption {
+        let route: WorkspaceRoute
+        let position: Double
+        let wasCommitting: Bool
+
+        func position(for progress: Double) -> Double {
+            let delta = route.width < 0 ? -progress : progress
+            return min(1, max(0, position + 0.94 * delta))
+        }
+    }
+
     private struct Stage {
         let route: WorkspaceRoute
         let id = UUID()
@@ -183,6 +194,19 @@ final class WorkspaceAnimator {
     }
 
     var isSettling: Bool { release != nil || selectionDeadline != nil }
+    var isReleasing: Bool { release != nil }
+
+    func interrupt(in layout: DesktopLayout, direction: Int) -> Interruption? {
+        guard let stage, let release else { return nil }
+        let stagedDirection = stage.route.width > 0 ? 1 : -1
+        let settlingDirection = release.committing ? stagedDirection : -stagedDirection
+        guard direction == -settlingDirection, layout.route(direction: stagedDirection) == stage.route else { return nil }
+
+        timer?.invalidate()
+        timer = nil
+        self.release = nil
+        return Interruption(route: stage.route, position: stage.position, wasCommitting: release.committing)
+    }
 
     func prepareForInput() -> Bool {
         guard !isClearing else { return false }
@@ -213,12 +237,14 @@ final class WorkspaceAnimator {
         return true
     }
 
-    func settle(speed: Double, committing: Bool, pacing: WorkspacePacing, accelerateReturn: Bool) {
+    func settle(speed: Double, committing: Bool, pacing: WorkspacePacing, accelerateReturn: Bool,
+                usingReturnTiming: Bool? = nil) {
         guard let stage else { return }
-        let scale = pacing.scale(forReturning: !committing, accelerateReturn: accelerateReturn)
+        let returning = usingReturnTiming ?? !committing
+        let scale = pacing.scale(forReturning: returning, accelerateReturn: accelerateReturn)
         let motion = WorkspaceMotion(from: stage.position, speed: speed, returning: !committing,
                                      proMotionBlend: pacing.proMotionBlend)
-        let timing = pacing.timings.timing(forReturning: !committing)
+        let timing = pacing.timings.timing(forReturning: returning)
         release = Release(motion: WorkspaceRelease(motion: motion, scale: scale, timing: timing),
                           started: ProcessInfo.processInfo.systemUptime, interval: pacing.interval,
                           committing: committing)

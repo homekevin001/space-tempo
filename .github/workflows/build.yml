@@ -5,15 +5,20 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
-  release:
-    types: [published]
+    inputs:
+      runner:
+        description: macOS build environment
+        type: choice
+        required: true
+        default: macos-26
+        options: [macos-26, xcode-27]
 
 permissions:
   contents: read
 
 jobs:
   macos:
-    runs-on: xcode-27
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
@@ -33,33 +38,20 @@ jobs:
             Tools/Verify.swift "$RUNNER_TEMP/WorkspaceBridge.o" -o "$RUNNER_TEMP/verify"
           "$RUNNER_TEMP/verify" --profiles-only
 
-      - name: Build for Apple silicon
-        run: bash build.sh "$RUNNER_TEMP/Space Tempo.zip"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
 
-      - name: Upload the development build
+      - name: Build the Apple silicon installer
+        run: |
+          python3 -m pip install dmgbuild==1.6.5
+          version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Resources/Info.plist)"
+          bash build.sh "$RUNNER_TEMP/Space-Tempo-$version-Apple-Silicon.dmg"
+
+      - name: Upload the installer
         if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v7
         with:
           name: space-tempo-macos
-          path: ${{ runner.temp }}/Space Tempo.zip
+          path: ${{ runner.temp }}/Space-Tempo-*-Apple-Silicon.dmg
           if-no-files-found: error
-
-  publish:
-    if: github.event_name == 'release'
-    needs: macos
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          name: space-tempo-macos
-          path: ${{ runner.temp }}/space-tempo
-      - name: Attach the Apple silicon app
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
-        run: |
-          archive="$RUNNER_TEMP/space-tempo/Space-Tempo-Apple-Silicon.zip"
-          mv "$RUNNER_TEMP/space-tempo/Space Tempo.zip" "$archive"
-          gh release upload "$RELEASE_TAG" "$archive" --repo "$GITHUB_REPOSITORY"

@@ -58,6 +58,7 @@ struct Verify {
         verifyTempo()
         verifyReleasePace()
         verifyWorkspaceMotion()
+        verifyWorkspaceHandoff()
         verifyCustomTiming()
         let middle = DesktopLayout(bounds: .zero, index: 1, spaceIDs: [2, 3, 4], refreshRate: 60)
         require(middle.neighbor(for: 0.5) == 4 && middle.neighbor(for: -0.5) == 2, "middle desktop neighbors")
@@ -149,6 +150,79 @@ struct Verify {
         require(layout.route(direction: 1) == WorkspaceRoute(display: "Main", origin: 3, destination: 4, width: 100),
                 "ordinary adjacent desktops use the workspace animation")
         require(layout.route(direction: -1) == nil, "a fullscreen neighbor stays native")
+    }
+
+    private static func verifyWorkspaceHandoff() {
+        enum Operation: Equatable {
+            case position(UInt64, Double)
+            case show(UInt64, Bool)
+            case select(UInt64)
+        }
+
+        let route = WorkspaceRoute(display: "Main", origin: 1, destination: 2, width: 100)
+        var current: UInt64? = route.origin
+        var operations: [Operation] = []
+        var completed = 0
+        let animator = WorkspaceAnimator(
+            currentSpace: { _ in current },
+            positionSpace: { space, offset in
+                operations.append(.position(space, offset))
+                return true
+            },
+            showSpace: { space, visible in
+                operations.append(.show(space, visible))
+                return true
+            },
+            selectSpace: { _, space in
+                operations.append(.select(space))
+                return true
+            }
+        )
+        animator.selectionFinished = { completed += 1 }
+        let pacing = WorkspacePacing(settings: SwipeSettings(), refreshRate: 120)!
+
+        require(animator.drag(route, to: 0.5), "an eligible desktop can stage a swipe")
+        require(Array(operations.suffix(2)) == [.position(2, 50), .position(1, -50)],
+                "progress fills the display from the destination before moving the origin")
+        require(animator.drag(route, to: 0.25), "a swipe can reverse direction before release")
+        require(Array(operations.suffix(2)) == [.position(1, -25), .position(2, 75)],
+                "reversing fills the display from the origin first")
+
+        animator.settle(speed: 4, committing: true, pacing: pacing, accelerateReturn: true)
+        require(!animator.prepareForInput() && !animator.prepareForInput() && completed == 0,
+                "successive input waits for the one outstanding selection")
+        require(operations.filter { $0 == .select(2) }.count == 1 &&
+                !operations.contains(.show(1, false)) && !operations.contains(.show(2, false)),
+                "while the destination is unconfirmed neither desktop is hidden")
+        current = route.destination
+        require(animator.activeSpaceDidChange() && completed == 1 && animator.prepareForInput(),
+                "the display hands off to the next input after selection")
+        require(Array(operations.suffix(4)) == [.position(2, 0), .show(2, true), .show(1, false), .position(1, 0)],
+                "the selected desktop is covering the screen before the old one is hidden")
+
+        operations.removeAll()
+        require(!animator.drag(route, to: 0.2) && operations.isEmpty,
+                "a gesture based on a stale active desktop cannot stage")
+
+        current = route.origin
+        require(animator.drag(route, to: 0.5), "the original desktop can start another transition")
+        animator.settle(speed: 2, committing: true, pacing: pacing, accelerateReturn: true)
+        require(!animator.prepareForInput(), "a second selection can remain unconfirmed")
+        let deadline = Date(timeIntervalSinceNow: 0.5)
+        while completed < 2 && Date() < deadline {
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+        }
+        require(completed == 2 && animator.prepareForInput(),
+                "a missing confirmation cannot block later input indefinitely")
+        require(Array(operations.suffix(2)) == [.position(1, 0), .position(2, 0)] &&
+                !operations.contains(.show(2, false)),
+                "a late selection can still display its destination after a timeout")
+        require(!animator.drag(route, to: 0.3), "further input stays native while selection is unconfirmed")
+        current = route.destination
+        _ = animator.activeSpaceDidChange()
+        let reverse = WorkspaceRoute(display: "Main", origin: 2, destination: 1, width: -100)
+        require(animator.drag(reverse, to: 0.3), "a confirmed desktop change allows shared motion again")
+        animator.reset()
     }
 
     private static func verifyReleasePace() {

@@ -22,9 +22,15 @@ final class SwipeTap {
 
     private let desktops = DesktopLayoutReader()
     private lazy var inventory = SpaceInventory()
-    private lazy var animator = WorkspaceAnimator { [weak self] in self?.inventory?.currentSpace(on: $0) }
+    private lazy var animator: WorkspaceAnimator = {
+        let animator = WorkspaceAnimator(currentSpace: { [weak self] in self?.inventory?.currentSpace(on: $0) })
+        animator.selectionFinished = { [weak self] in self?.replayDeferredInput() }
+        return animator
+    }()
     private var tracking: NativeTracking?
     private var gesture: WorkspaceGesture?
+    private var deferredEvents: [CGEvent] = []
+    private var deferredGestureSender: UInt64?
     private var abandonedSender: UInt64?
     private var gestureDeadline: Timer?
     private var tap: CFMachPort?
@@ -41,6 +47,7 @@ final class SwipeTap {
     }
 
     func apply(_ settings: SwipeSettings) {
+        if self.settings.canAdjustWorkspace && !settings.canAdjustWorkspace { invalidateTracking() }
         self.settings = settings
     }
 
@@ -101,6 +108,9 @@ final class SwipeTap {
     func invalidateTracking() {
         tracking = nil
         abandonGesture()
+        if let deferredGestureSender { abandonedSender = deferredGestureSender }
+        deferredGestureSender = nil
+        deferredEvents.removeAll(keepingCapacity: true)
         if workspaceAvailable { animator.reset() }
     }
 
@@ -140,8 +150,8 @@ final class SwipeTap {
             abandonedSender = nil
             if workspaceAvailable, !shouldTryWorkspace { animator.reset() }
             guard let payload = swipe.payload() else { return original }
+            if shouldTryWorkspace, !prepareWorkspace(for: event, sender: payload.sender) { return nil }
             if shouldTryWorkspace,
-               animator.prepareForInput(),
                let layout = inventory?.read(at: event.location),
                let pacing = WorkspacePacing(settings: settings, refreshRate: layout.refreshRate),
                layout.route(direction: -1) != nil || layout.route(direction: 1) != nil,
@@ -157,6 +167,11 @@ final class SwipeTap {
             }
             beginNative(event, sender: payload.sender)
             return original
+        }
+        if let sender = deferredGestureSender, swipe.payload()?.sender == sender {
+            deferEvent(event)
+            if swipe.phase != .changed { deferredGestureSender = nil }
+            return nil
         }
         if let gesture {
             return handleWorkspaceSwipe(swipe, gesture: gesture, proxy: proxy)
@@ -174,14 +189,33 @@ final class SwipeTap {
         workspaceAvailable && settings.canAdjustWorkspace
     }
 
+    private func prepareWorkspace(for event: CGEvent, sender: UInt64? = nil) -> Bool {
+        if deferredEvents.isEmpty, animator.prepareForInput() { return true }
+        // Keep each input sequence together until WindowServer confirms the previous selection.
+        deferEvent(event)
+        if let sender { deferredGestureSender = sender }
+        return false
+    }
+
+    private func deferEvent(_ event: CGEvent) {
+        if let copy = event.copy() { deferredEvents.append(copy) }
+    }
+
+    private func replayDeferredInput() {
+        let events = deferredEvents
+        deferredEvents.removeAll(keepingCapacity: true)
+        deferredGestureSender = nil
+        for event in events { event.post(tap: .cgSessionEventTap) }
+    }
+
     private func handleShortcut(_ event: CGEvent) -> Bool {
         guard shouldTryWorkspace else { return false }
         let direction = Int(tempoSpaceShortcutDirection(event))
         guard direction != 0 else { return false }
         if animator.isSettling, event.getIntegerValueField(.keyboardEventAutorepeat) != 0 { return true }
         abandonGesture()
-        guard animator.prepareForInput(),
-              let layout = inventory?.read(at: event.location),
+        guard prepareWorkspace(for: event) else { return true }
+        guard let layout = inventory?.read(at: event.location),
               let pacing = WorkspacePacing(settings: settings, refreshRate: layout.refreshRate, keyboard: true),
               let route = layout.route(direction: direction), animator.drag(route, to: 0) else { return false }
         tracking = nil

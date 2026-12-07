@@ -158,13 +158,26 @@ final class WorkspaceAnimator {
     }
 
     private let currentSpace: (String) -> UInt64?
+    private let positionSpace: (UInt64, Double) -> Bool
+    private let showSpace: (UInt64, Bool) -> Bool
+    private let selectSpace: (String, UInt64) -> Bool
     private var stage: Stage?
     private var release: Release?
     private var selectionDeadline: TimeInterval?
+    private var unconfirmedSelection: WorkspaceRoute?
     private var timer: Timer?
+    var selectionFinished: (() -> Void)?
 
-    init(currentSpace: @escaping (String) -> UInt64?) {
+    init(currentSpace: @escaping (String) -> UInt64?,
+         positionSpace: @escaping (UInt64, Double) -> Bool = tempoPositionSpace,
+         showSpace: @escaping (UInt64, Bool) -> Bool = tempoShowSpace,
+         selectSpace: @escaping (String, UInt64) -> Bool = { display, space in
+             display.withCString { tempoSelectSpace($0, space) }
+         }) {
         self.currentSpace = currentSpace
+        self.positionSpace = positionSpace
+        self.showSpace = showSpace
+        self.selectSpace = selectSpace
     }
 
     var isSettling: Bool { release != nil || selectionDeadline != nil }
@@ -178,11 +191,13 @@ final class WorkspaceAnimator {
     }
 
     func drag(_ route: WorkspaceRoute, to position: Double) -> Bool {
+        guard selectionDeadline == nil, unconfirmedSelection?.display != route.display else { return false }
         if stage?.route != route {
             reset()
-            guard tempoPositionSpace(route.destination, route.width),
-                  tempoShowSpace(route.destination, true) else {
-                _ = tempoPositionSpace(route.destination, 0)
+            guard currentSpace(route.display) == route.origin else { return false }
+            guard positionSpace(route.destination, route.width),
+                  showSpace(route.destination, true) else {
+                _ = positionSpace(route.destination, 0)
                 return false
             }
             stage = Stage(route: route)
@@ -211,16 +226,28 @@ final class WorkspaceAnimator {
     }
 
     func activeSpaceDidChange() -> Bool {
+        if let pending = unconfirmedSelection,
+           let current = currentSpace(pending.display), current != pending.origin {
+            unconfirmedSelection = nil
+        }
         guard let stage, let current = currentSpace(stage.route.display) else { return false }
         guard current != stage.route.origin else { return false }
-        clear(stage, current: current)
+        if selectionDeadline != nil {
+            completeSelection(stage, current: current)
+        } else {
+            clear(stage, current: current)
+        }
         return true
     }
 
     func reset() {
         if let stage {
-            let current = currentSpace(stage.route.display) ?? (selectionDeadline == nil ? stage.route.origin : nil)
-            clear(stage, current: current)
+            let current = currentSpace(stage.route.display)
+            if selectionDeadline != nil {
+                clearSelection(stage, current: current)
+            } else {
+                clear(stage, current: current ?? stage.route.origin)
+            }
         }
     }
 
@@ -228,8 +255,13 @@ final class WorkspaceAnimator {
         guard let stage else { return false }
         if stage.position == position { return true }
         let route = stage.route
-        guard tempoPositionSpace(route.origin, -route.width * position),
-              tempoPositionSpace(route.destination, route.width * (1 - position)) else { return false }
+        let originOffset = -route.width * position
+        let destinationOffset = route.width * (1 - position)
+        // Fill the part of the display the other desktop is about to uncover.
+        let moved = position > stage.position
+            ? positionSpace(route.destination, destinationOffset) && positionSpace(route.origin, originOffset)
+            : positionSpace(route.origin, originOffset) && positionSpace(route.destination, destinationOffset)
+        guard moved else { return false }
         self.stage?.position = position
         return true
     }
@@ -255,7 +287,7 @@ final class WorkspaceAnimator {
         }
         let route = stage.route
         release = nil
-        guard route.display.withCString({ tempoSelectSpace($0, route.destination) }) else {
+        guard selectSpace(route.display, route.destination) else {
             reset()
             return
         }
@@ -267,8 +299,22 @@ final class WorkspaceAnimator {
         guard let stage, let deadline = selectionDeadline else { return }
         let current = currentSpace(stage.route.display)
         if current == stage.route.destination || ProcessInfo.processInfo.systemUptime >= deadline {
-            clear(stage, current: current)
+            completeSelection(stage, current: current)
         }
+    }
+
+    private func completeSelection(_ stage: Stage, current: UInt64?) {
+        clearSelection(stage, current: current)
+        selectionFinished?()
+    }
+
+    private func clearSelection(_ stage: Stage, current: UInt64?) {
+        // A late selection can still arrive. Release our transforms and leave switching to macOS
+        // until there is a new active desktop on this display.
+        if current == nil || current == stage.route.origin {
+            unconfirmedSelection = stage.route
+        }
+        clear(stage, current: current == stage.route.destination ? current : nil)
     }
 
     private func clear(_ stage: Stage, current: UInt64?) {
@@ -278,13 +324,16 @@ final class WorkspaceAnimator {
         selectionDeadline = nil
         self.stage = nil
         let route = stage.route
-        if current == route.destination {
-            _ = tempoShowSpace(route.origin, false)
-        } else if current != nil {
-            _ = tempoPositionSpace(route.origin, 0)
-            _ = tempoShowSpace(route.destination, false)
+        if let current, current == route.origin || current == route.destination {
+            let previous = current == route.origin ? route.destination : route.origin
+            if positionSpace(current, 0), showSpace(current, true) {
+                _ = showSpace(previous, false)
+            }
+            _ = positionSpace(previous, 0)
+        } else {
+            _ = positionSpace(route.origin, 0)
+            _ = positionSpace(route.destination, 0)
+            if current != nil { _ = showSpace(route.destination, false) }
         }
-        _ = tempoPositionSpace(route.origin, 0)
-        _ = tempoPositionSpace(route.destination, 0)
     }
 }

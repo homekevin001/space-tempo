@@ -163,6 +163,7 @@ struct Verify {
         var current: UInt64? = route.origin
         var operations: [Operation] = []
         var completed = 0
+        var selectionObserver: (() -> Void)?
         let animator = WorkspaceAnimator(
             currentSpace: { _ in current },
             positionSpace: { space, offset in
@@ -175,10 +176,11 @@ struct Verify {
             },
             selectSpace: { _, space in
                 operations.append(.select(space))
+                selectionObserver?()
                 return true
             }
         )
-        animator.selectionFinished = { completed += 1 }
+        animator.handoffFinished = { completed += 1 }
         let pacing = WorkspacePacing(settings: SwipeSettings(), refreshRate: 120)!
 
         require(animator.drag(route, to: 0.5), "an eligible desktop can stage a swipe")
@@ -223,6 +225,21 @@ struct Verify {
         let reverse = WorkspaceRoute(display: "Main", origin: 2, destination: 1, width: -100)
         require(animator.drag(reverse, to: 0.3), "a confirmed desktop change allows shared motion again")
         animator.reset()
+
+        current = route.origin
+        operations.removeAll()
+        completed = 0
+        selectionObserver = {
+            current = route.destination
+            _ = animator.activeSpaceDidChange()
+        }
+        require(animator.drag(route, to: 0.3), "a new transition can be staged after recovery")
+        animator.settle(speed: 3, committing: true, pacing: pacing, accelerateReturn: true)
+        require(animator.prepareForInput() && completed == 1 && !animator.isSettling,
+                "a selection confirmed during submission completes the handoff once")
+        require(operations.filter { $0 == .show(1, false) }.count == 1,
+                "an acknowledgement received during selection only hides the origin once")
+        selectionObserver = nil
     }
 
     private static func verifyReleasePace() {

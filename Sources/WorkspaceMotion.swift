@@ -147,6 +147,7 @@ struct WorkspaceRelease {
 final class WorkspaceAnimator {
     private struct Stage {
         let route: WorkspaceRoute
+        let id = UUID()
         var position = 0.0
     }
 
@@ -166,7 +167,8 @@ final class WorkspaceAnimator {
     private var selectionDeadline: TimeInterval?
     private var unconfirmedSelection: WorkspaceRoute?
     private var timer: Timer?
-    var selectionFinished: (() -> Void)?
+    private var isClearing = false
+    var handoffFinished: (() -> Void)?
 
     init(currentSpace: @escaping (String) -> UInt64?,
          positionSpace: @escaping (UInt64, Double) -> Bool = tempoPositionSpace,
@@ -183,15 +185,16 @@ final class WorkspaceAnimator {
     var isSettling: Bool { release != nil || selectionDeadline != nil }
 
     func prepareForInput() -> Bool {
+        guard !isClearing else { return false }
         if let release { finish(committing: release.committing) }
         if selectionDeadline != nil { resolveSelection() }
-        guard selectionDeadline == nil else { return false }
+        guard selectionDeadline == nil, !isClearing else { return false }
         reset()
         return true
     }
 
     func drag(_ route: WorkspaceRoute, to position: Double) -> Bool {
-        guard selectionDeadline == nil, unconfirmedSelection?.display != route.display else { return false }
+        guard selectionDeadline == nil, !isClearing, unconfirmedSelection?.display != route.display else { return false }
         if stage?.route != route {
             reset()
             guard currentSpace(route.display) == route.origin else { return false }
@@ -202,8 +205,9 @@ final class WorkspaceAnimator {
             }
             stage = Stage(route: route)
         }
+        let id = stage?.id
         guard draw(position) else {
-            reset()
+            if stage?.id == id { reset() }
             return false
         }
         return true
@@ -232,22 +236,13 @@ final class WorkspaceAnimator {
         }
         guard let stage, let current = currentSpace(stage.route.display) else { return false }
         guard current != stage.route.origin else { return false }
-        if selectionDeadline != nil {
-            completeSelection(stage, current: current)
-        } else {
-            clear(stage, current: current)
-        }
-        return true
+        return clear(stage, current: current)
     }
 
     func reset() {
         if let stage {
-            let current = currentSpace(stage.route.display)
-            if selectionDeadline != nil {
-                clearSelection(stage, current: current)
-            } else {
-                clear(stage, current: current ?? stage.route.origin)
-            }
+            let current = currentSpace(stage.route.display) ?? (selectionDeadline == nil ? stage.route.origin : nil)
+            _ = clear(stage, current: current)
         }
     }
 
@@ -261,7 +256,7 @@ final class WorkspaceAnimator {
         let moved = position > stage.position
             ? positionSpace(route.destination, destinationOffset) && positionSpace(route.origin, originOffset)
             : positionSpace(route.origin, originOffset) && positionSpace(route.destination, destinationOffset)
-        guard moved else { return false }
+        guard moved, self.stage?.id == stage.id else { return false }
         self.stage?.position = position
         return true
     }
@@ -271,27 +266,36 @@ final class WorkspaceAnimator {
             resolveSelection()
             return
         }
-        guard let release else { return }
+        guard let release, let stage else { return }
         let elapsed = ProcessInfo.processInfo.systemUptime - release.started
         if elapsed >= release.motion.duration {
             finish(committing: release.committing)
-        } else if !draw(release.motion.position(at: elapsed + release.interval)) {
+        } else if !draw(release.motion.position(at: elapsed + release.interval)), self.stage?.id == stage.id {
             reset()
         }
     }
 
     private func finish(committing: Bool) {
-        guard committing, let stage, draw(1) else {
+        guard committing, let stage else {
+            reset()
+            return
+        }
+        let drawn = draw(1)
+        guard self.stage?.id == stage.id, selectionDeadline == nil else { return }
+        guard drawn else {
             reset()
             return
         }
         let route = stage.route
         release = nil
+        selectionDeadline = ProcessInfo.processInfo.systemUptime + 0.10
         guard selectSpace(route.display, route.destination) else {
-            reset()
+            if self.stage?.id == stage.id {
+                selectionDeadline = nil
+                reset()
+            }
             return
         }
-        selectionDeadline = ProcessInfo.processInfo.systemUptime + 0.10
         resolveSelection()
     }
 
@@ -299,25 +303,25 @@ final class WorkspaceAnimator {
         guard let stage, let deadline = selectionDeadline else { return }
         let current = currentSpace(stage.route.display)
         if current == stage.route.destination || ProcessInfo.processInfo.systemUptime >= deadline {
-            completeSelection(stage, current: current)
+            _ = clear(stage, current: current)
         }
     }
 
-    private func completeSelection(_ stage: Stage, current: UInt64?) {
-        clearSelection(stage, current: current)
-        selectionFinished?()
-    }
-
-    private func clearSelection(_ stage: Stage, current: UInt64?) {
+    private func clear(_ stage: Stage, current reported: UInt64?) -> Bool {
+        // An acknowledgement can be delivered while another callback reads the active desktop.
+        guard self.stage?.id == stage.id else { return false }
+        isClearing = true
+        defer {
+            isClearing = false
+            handoffFinished?()
+        }
+        let wasSelecting = selectionDeadline != nil
         // A late selection can still arrive. Release our transforms and leave switching to macOS
         // until there is a new active desktop on this display.
-        if current == nil || current == stage.route.origin {
+        if wasSelecting, reported == nil || reported == stage.route.origin {
             unconfirmedSelection = stage.route
         }
-        clear(stage, current: current == stage.route.destination ? current : nil)
-    }
-
-    private func clear(_ stage: Stage, current: UInt64?) {
+        let current = wasSelecting && reported != stage.route.destination ? nil : reported
         timer?.invalidate()
         timer = nil
         release = nil
@@ -335,5 +339,6 @@ final class WorkspaceAnimator {
             _ = positionSpace(route.destination, 0)
             if current != nil { _ = showSpace(route.destination, false) }
         }
+        return true
     }
 }

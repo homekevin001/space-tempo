@@ -24,13 +24,14 @@ final class SwipeTap {
     private lazy var inventory = SpaceInventory()
     private lazy var animator: WorkspaceAnimator = {
         let animator = WorkspaceAnimator(currentSpace: { [weak self] in self?.inventory?.currentSpace(on: $0) })
-        animator.selectionFinished = { [weak self] in self?.replayDeferredInput() }
+        animator.handoffFinished = { [weak self] in self?.scheduleDeferredInput() }
         return animator
     }()
     private var tracking: NativeTracking?
     private var gesture: WorkspaceGesture?
     private var deferredEvents: [CGEvent] = []
     private var deferredGestureSender: UInt64?
+    private var replayScheduled = false
     private var abandonedSender: UInt64?
     private var gestureDeadline: Timer?
     private var tap: CFMachPort?
@@ -40,6 +41,7 @@ final class SwipeTap {
     private var inputMonitoring = false
     private var receivesKeyboard = false
     private static let keyboardMask: CGEventMask = 1 << CGEventType.keyDown.rawValue
+    private static let forwardedEvent: Int64 = 0x5350_4143_4554_454d
     var disabled: (() -> Void)?
 
     var needsKeyboardPermission: Bool {
@@ -124,11 +126,12 @@ final class SwipeTap {
     private static let receive: CGEventTapCallBack = { proxy, type, event, context in
         guard let context else { return Unmanaged.passUnretained(event) }
         let tap = Unmanaged<SwipeTap>.fromOpaque(context).takeUnretainedValue()
-        return tap.handle(proxy: proxy, type: type, event: event)
+        guard let result = tap.handle(proxy: proxy, type: type, event: event) else { return nil }
+        return result === event ? Unmanaged.passUnretained(event) : Unmanaged.passRetained(result)
     }
 
-    private func handle(proxy: CGEventTapProxy?, type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
-        let original = Unmanaged.passUnretained(event)
+    private func handle(proxy: CGEventTapProxy?, type: CGEventType, event: CGEvent) -> CGEvent? {
+        let original = event
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             invalidateTracking()
             if type == .tapDisabledByTimeout, let tap {
@@ -140,6 +143,8 @@ final class SwipeTap {
         }
 
         guard settings.enabled else { return original }
+        if event.getIntegerValueField(.eventSourceUnixProcessID) == Int64(getpid()),
+           event.getIntegerValueField(.eventSourceUserData) == Self.forwardedEvent { return original }
         if type == .keyDown {
             return handleShortcut(event) ? nil : original
         }
@@ -201,11 +206,28 @@ final class SwipeTap {
         if let copy = event.copy() { deferredEvents.append(copy) }
     }
 
+    private func scheduleDeferredInput() {
+        guard !deferredEvents.isEmpty, !replayScheduled else { return }
+        replayScheduled = true
+        DispatchQueue.main.async { [weak self] in self?.replayDeferredInput() }
+    }
+
     private func replayDeferredInput() {
+        replayScheduled = false
         let events = deferredEvents
         deferredEvents.removeAll(keepingCapacity: true)
         deferredGestureSender = nil
-        for event in events { event.post(tap: .cgSessionEventTap) }
+        // Posting through the session first would rewrite the original gesture's source.
+        for event in events {
+            if let result = handle(proxy: nil, type: event.type, event: event) {
+                postDeferredEvent(result)
+            }
+        }
+    }
+
+    private func postDeferredEvent(_ event: CGEvent) {
+        event.setIntegerValueField(.eventSourceUserData, value: Self.forwardedEvent)
+        event.post(tap: .cgSessionEventTap)
     }
 
     private func handleShortcut(_ event: CGEvent) -> Bool {
@@ -224,8 +246,8 @@ final class SwipeTap {
     }
 
     private func handleWorkspaceSwipe(_ swipe: DockSwipe, gesture: WorkspaceGesture,
-                                      proxy: CGEventTapProxy?) -> Unmanaged<CGEvent>? {
-        let original = Unmanaged.passUnretained(swipe.event)
+                                      proxy: CGEventTapProxy?) -> CGEvent? {
+        let original = swipe.event
         guard swipe.payload()?.sender == gesture.sender else { return original }
         if swipe.phase == .changed {
             guard swipe.progress != 0 else {
@@ -271,7 +293,11 @@ final class SwipeTap {
     private func replayBegin(_ gesture: WorkspaceGesture, proxy: CGEventTapProxy?) {
         stopBuffering()
         beginNative(gesture.began, sender: gesture.sender, layout: gesture.layout)
-        gesture.began.tapPostEvent(proxy)
+        if let proxy {
+            gesture.began.tapPostEvent(proxy)
+        } else {
+            postDeferredEvent(gesture.began)
+        }
     }
 
     private func abandonGesture() {
@@ -296,9 +322,9 @@ final class SwipeTap {
         }
     }
 
-    private func handleNativeSwipe(_ swipe: DockSwipe) -> Unmanaged<CGEvent> {
+    private func handleNativeSwipe(_ swipe: DockSwipe) -> CGEvent {
         let event = swipe.event
-        let original = Unmanaged.passUnretained(event)
+        let original = event
         switch swipe.phase {
         case .began:
             break
@@ -321,7 +347,7 @@ final class SwipeTap {
                                                         original: swipe.velocity, refreshRate: layout.refreshRate),
                   let release = swipe.replacingVelocity(with: target, payload: payload)
             else { return original }
-            return Unmanaged.passRetained(release)
+            return release
         }
         return original
     }

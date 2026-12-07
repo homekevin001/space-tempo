@@ -22,6 +22,12 @@ struct DesktopLayout {
     var workspace: WorkspaceDisplay? = nil
 
     var count: Int { spaceIDs.count }
+    var isAtEdge: Bool { count > 1 && (index == 0 || index == count - 1) }
+
+    func isPastEdge(_ progress: Double) -> Bool {
+        guard isAtEdge, progress.isFinite else { return false }
+        return index == 0 ? progress < 0 : progress > 0
+    }
 
     func neighbor(for progress: Double) -> UInt64? {
         guard progress.isFinite, progress != 0 else { return nil }

@@ -64,6 +64,11 @@ struct Verify {
         require(middle.neighbor(for: 0.5) == 4 && middle.neighbor(for: -0.5) == 2, "middle desktop neighbors")
         let edge = DesktopLayout(bounds: .zero, index: 0, spaceIDs: [2, 3, 4], refreshRate: 60)
         require(edge.neighbor(for: -0.5) == nil && edge.neighbor(for: 0.5) == 3, "desktop boundary")
+        let rightEdge = DesktopLayout(bounds: .zero, index: 2, spaceIDs: [2, 3, 4], refreshRate: 120)
+        require(edge.isPastEdge(-0.5) && !edge.isPastEdge(0.5), "outward and inward motion at the left edge")
+        require(rightEdge.isPastEdge(0.5) && !rightEdge.isPastEdge(-0.5), "outward and inward motion at the right edge")
+        require(!rightEdge.isPastEdge(0) && !rightEdge.isPastEdge(.infinity) &&
+                !middle.isPastEdge(0.5), "only real outward movement at an edge is constrained")
     }
 
     private static func verifyCustomTiming() {

@@ -14,9 +14,10 @@ final class SwipeTap {
         let sender: UInt64
         let began: CGEvent
         let layout: DesktopLayout
-        let pacing: WorkspacePacing
+        let pacing: WorkspacePacing?
         let accelerateReturn: Bool
         var ownsMotion = false
+        var hitEdge = false
         var direction: Int?
     }
 
@@ -158,17 +159,19 @@ final class SwipeTap {
             if shouldTryWorkspace, !prepareWorkspace(for: event, sender: payload.sender) { return nil }
             if shouldTryWorkspace,
                let layout = inventory?.read(at: event.location),
-               let pacing = WorkspacePacing(settings: settings, refreshRate: layout.refreshRate),
                layout.route(direction: -1) != nil || layout.route(direction: 1) != nil,
                let began = event.copy() {
-                gesture = WorkspaceGesture(sender: payload.sender, began: began, layout: layout,
-                                           pacing: pacing, accelerateReturn: settings.accelerateCancel)
-                let deadline = Timer(timeInterval: 15, repeats: false) { [weak self] _ in
-                    self?.invalidateTracking()
+                let pacing = WorkspacePacing(settings: settings, refreshRate: layout.refreshRate)
+                if pacing != nil || layout.isAtEdge {
+                    gesture = WorkspaceGesture(sender: payload.sender, began: began, layout: layout,
+                                               pacing: pacing, accelerateReturn: settings.accelerateCancel)
+                    let deadline = Timer(timeInterval: 15, repeats: false) { [weak self] _ in
+                        self?.invalidateTracking()
+                    }
+                    gestureDeadline = deadline
+                    RunLoop.main.add(deadline, forMode: .common)
+                    return nil
                 }
-                gestureDeadline = deadline
-                RunLoop.main.add(deadline, forMode: .common)
-                return nil
             }
             beginNative(event, sender: payload.sender)
             return original
@@ -249,8 +252,11 @@ final class SwipeTap {
                                       proxy: CGEventTapProxy?) -> CGEvent? {
         let original = swipe.event
         guard swipe.payload()?.sender == gesture.sender else { return original }
+        let pastEdge = gesture.layout.isPastEdge(swipe.progress)
         if swipe.phase == .changed {
-            guard swipe.progress != 0 else {
+            guard swipe.progress != 0, !pastEdge else {
+                // Keep the gesture available in case the user's fingers turn back toward a desktop.
+                if pastEdge { self.gesture?.hitEdge = true }
                 if gesture.ownsMotion {
                     animator.reset()
                     self.gesture?.direction = nil
@@ -258,7 +264,7 @@ final class SwipeTap {
                 return nil
             }
             let direction = swipe.progress > 0 ? 1 : -1
-            if let route = gesture.layout.route(direction: direction),
+            if gesture.pacing != nil, let route = gesture.layout.route(direction: direction),
                animator.drag(route, to: WorkspaceMotion.dragPosition(swipe.progress)) {
                 self.gesture?.ownsMotion = true
                 self.gesture?.direction = direction
@@ -274,17 +280,17 @@ final class SwipeTap {
         }
 
         stopBuffering()
-        guard gesture.ownsMotion else {
+        if !gesture.ownsMotion, !gesture.hitEdge, !pastEdge {
             replayBegin(gesture, proxy: proxy)
             return handleNativeSwipe(swipe)
         }
-        if let direction = gesture.direction {
+        if let direction = gesture.direction, let pacing = gesture.pacing {
             let signedProgress = swipe.progress * Double(direction)
             let rawSpeed = swipe.velocity.isFinite ? swipe.velocity * Double(direction) : 0
             let committing = swipe.phase == .ended && signedProgress > 0 &&
                 (signedProgress >= 0.33 || signedProgress + 0.036 * max(0, rawSpeed) >= 0.35)
             animator.settle(speed: 0.94 * max(0, committing ? rawSpeed : -rawSpeed),
-                            committing: committing, pacing: gesture.pacing, accelerateReturn: gesture.accelerateReturn)
+                            committing: committing, pacing: pacing, accelerateReturn: gesture.accelerateReturn)
         }
         swipe.closeWithoutMotion()
         return original

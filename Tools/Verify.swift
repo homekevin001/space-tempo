@@ -254,26 +254,68 @@ struct Verify {
         require(animator.drag(route, to: 0.5), "a desktop can start a transition for a quick reversal")
         animator.settle(speed: 2, committing: true, pacing: pacing, accelerateReturn: true)
         let beforeReversal = operations
-        require(animator.interrupt(in: layout, direction: 1) == nil, "same-direction input cannot reverse an active release")
-        guard let reversal = animator.interrupt(in: layout, direction: -1) else {
+        require(animator.continueMotion(in: layout, direction: 1) == nil, "a continuation beyond the final desktop stays native")
+        guard let reversal = animator.continueMotion(in: layout, direction: -1) else {
             fatalError("opposite input must take over an active release")
         }
-        require(reversal.wasCommitting && reversal.position > 0.5 && reversal.position < 1,
+        require(reversal.previousTarget == 1 && reversal.target == 0 && reversal.position > 0.5 && reversal.position < 1,
                 "the next input starts at the visible position in the previous release")
         require(operations == beforeReversal && !animator.isSettling,
                 "taking over the release issues no transform, hide or selection")
         require(reversal.position(for: -0.01) < reversal.position, "the first reverse movement has no second drag threshold")
-        require(animator.drag(reversal.route, to: reversal.position(for: -0.2)) &&
-                operations.count == beforeReversal.count + 2 &&
+        animator.drag(reversal, progress: -0.2)
+        require(operations.count == beforeReversal.count + 2 &&
                 !operations.contains(.select(2)), "an opposite drag moves the existing pair")
-        animator.settle(speed: 1, committing: false, pacing: pacing, accelerateReturn: true, usingReturnTiming: false)
-        guard let secondReversal = animator.interrupt(in: layout, direction: 1) else {
+        animator.settle(reversal, speed: 1, completing: true, pacing: pacing, accelerateReturn: true)
+        guard let secondReversal = animator.continueMotion(in: layout, direction: 1) else {
             fatalError("an animation returning to the origin can be interrupted too")
         }
-        require(!secondReversal.wasCommitting && secondReversal.position > 0 &&
+        require(secondReversal.previousTarget == 0 && secondReversal.target == 1 && secondReversal.position > 0 &&
                 secondReversal.position < reversal.position && !operations.contains(.select(2)),
                 "a second reversal retains the current position without committing the previous direction")
         animator.reset()
+
+        let row = DesktopLayout(bounds: layout.bounds, index: 0, spaceIDs: [1, 2, 3, 4], refreshRate: 120,
+                                workspace: WorkspaceDisplay(identifier: "Main", ordinarySpaces: [1, 2, 3, 4]))
+        for completes in [true, false] {
+            current = route.origin
+            operations.removeAll()
+            require(animator.drag(route, to: 0.55), "stage the first swipe before a second in the same direction")
+            animator.settle(speed: 2, committing: true, pacing: pacing, accelerateReturn: true)
+            let beforeContinuation = operations
+            guard let second = animator.continueMotion(in: row, direction: 1) else {
+                fatalError("same-direction input must take over when another desktop is available")
+            }
+            require(second.previousTarget == 1 && second.target == 2 && operations == beforeContinuation,
+                    "the next desktop is chosen from the previous intended destination without a visual jump")
+            animator.drag(second, progress: 0.55)
+            require(operations.contains(.show(3, true)) && !operations.contains(.select(2)),
+                    "the second swipe can draw the third desktop within the same gesture callback")
+            animator.settle(second, speed: 2, completing: completes, pacing: pacing, accelerateReturn: true)
+
+            let target: UInt64
+            if completes {
+                guard let third = animator.continueMotion(in: row, direction: 1) else {
+                    fatalError("a third swipe must be able to extend the same transition")
+                }
+                animator.drag(third, progress: 0.55)
+                animator.settle(third, speed: 2, completing: true, pacing: pacing, accelerateReturn: true)
+                target = 4
+            } else {
+                target = 2
+            }
+            selectionObserver = {
+                current = target
+                _ = animator.activeSpaceDidChange()
+            }
+            require(animator.prepareForInput() && operations.filter {
+                if case .select = $0 { return true }
+                return false
+            } == [.select(target)], "a burst commits the last accepted desktop and a cancellation returns to the intended one")
+            require(operations.contains(.show(1, false)) && operations.contains(.position(target, 0)),
+                    "the original desktop is hidden only after the destination covers the display")
+            selectionObserver = nil
+        }
     }
 
     private static func verifyReleasePace() {

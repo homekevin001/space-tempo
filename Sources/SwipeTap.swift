@@ -22,7 +22,7 @@ final class SwipeTap {
         var pacing: WorkspacePacing?
         let accelerateReturn: Bool
         var followsRelease: Bool
-        var interruption: WorkspaceAnimator.Interruption?
+        var continuation: WorkspaceAnimator.Continuation?
         var ownsMotion = false
         var direction: Int?
     }
@@ -263,9 +263,8 @@ final class SwipeTap {
         if deferredEvents.isEmpty, animator.isReleasing,
            let layout = inventory?.read(at: event.location),
            let pacing = WorkspacePacing(settings: settings, refreshRate: layout.refreshRate, keyboard: true),
-           let interruption = animator.interrupt(in: layout, direction: direction) {
-            animator.settle(speed: 0, committing: !interruption.wasCommitting, pacing: pacing,
-                            accelerateReturn: false, usingReturnTiming: false)
+           let continuation = animator.continueMotion(in: layout, direction: direction) {
+            animator.settle(continuation, speed: 0, completing: true, pacing: pacing, accelerateReturn: false)
             return true
         }
         if animator.isReleasing {
@@ -290,11 +289,12 @@ final class SwipeTap {
             if swipe.phase == .changed && swipe.progress == 0 { return nil }
             let layout = inventory?.read(at: gesture.began.location)
             let pacing = layout.flatMap { WorkspacePacing(settings: settings, refreshRate: $0.refreshRate) }
+            let direction = swipe.progress > 0 ? 1 : -1
             if let layout, pacing != nil, swipe.phase == .changed,
-               let interruption = animator.interrupt(in: layout, direction: swipe.progress > 0 ? 1 : -1) {
-                gesture.interruption = interruption
+               let continuation = animator.continueMotion(in: layout, direction: direction) {
+                gesture.continuation = continuation
                 gesture.ownsMotion = true
-                gesture.direction = swipe.progress > 0 ? 1 : -1
+                gesture.direction = direction
             } else if animator.isSettling {
                 stopBuffering()
                 deferEvent(gesture.began)
@@ -313,8 +313,8 @@ final class SwipeTap {
         }
         let pastEdge = gesture.layout.isPastEdge(swipe.progress)
         if swipe.phase == .changed {
-            if let interruption = gesture.interruption {
-                _ = animator.drag(interruption.route, to: interruption.position(for: swipe.progress))
+            if let continuation = gesture.continuation {
+                animator.drag(continuation, progress: swipe.progress)
                 return nil
             }
             if pastEdge {
@@ -355,9 +355,14 @@ final class SwipeTap {
             let rawSpeed = swipe.velocity.isFinite ? swipe.velocity * Double(direction) : 0
             let completes = swipe.phase == .ended && signedProgress > 0 &&
                 (signedProgress >= 0.33 || signedProgress + 0.036 * max(0, rawSpeed) >= 0.35)
-            let committing = gesture.interruption.map { completes != $0.wasCommitting } ?? completes
-            animator.settle(speed: 0.94 * max(0, completes ? rawSpeed : -rawSpeed), committing: committing,
-                            pacing: pacing, accelerateReturn: gesture.accelerateReturn, usingReturnTiming: !completes)
+            let speed = 0.94 * max(0, completes ? rawSpeed : -rawSpeed)
+            if let continuation = gesture.continuation {
+                animator.settle(continuation, speed: speed, completing: completes,
+                                pacing: pacing, accelerateReturn: gesture.accelerateReturn)
+            } else {
+                animator.settle(speed: speed, committing: completes, pacing: pacing,
+                                accelerateReturn: gesture.accelerateReturn)
+            }
         }
         swipe.closeWithoutMotion()
         return original

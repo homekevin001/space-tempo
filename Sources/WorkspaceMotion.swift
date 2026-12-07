@@ -145,28 +145,47 @@ struct WorkspaceRelease {
 }
 
 final class WorkspaceAnimator {
-    struct Interruption {
-        let route: WorkspaceRoute
+    struct Continuation {
+        fileprivate let stageID: UUID
         let position: Double
-        let wasCommitting: Bool
+        let previousTarget: Int
+        let target: Int
+        fileprivate let direction: Double
+        fileprivate let bounds: ClosedRange<Double>
 
         func position(for progress: Double) -> Double {
-            let delta = route.width < 0 ? -progress : progress
-            return min(1, max(0, position + 0.94 * delta))
+            min(bounds.upperBound, max(bounds.lowerBound, position + 0.94 * direction * progress))
         }
     }
 
-    private struct Stage {
+    private final class Stage {
         let route: WorkspaceRoute
         let id = UUID()
         var position = 0.0
+        var spaces: [Int: UInt64]
+        var shown: Set<Int> = [0, 1]
+
+        init(route: WorkspaceRoute) {
+            self.route = route
+            spaces = [0: route.origin, 1: route.destination]
+        }
     }
 
     private struct Release {
         let motion: WorkspaceRelease
         let started: TimeInterval
         let interval: TimeInterval
-        let committing: Bool
+        let target: Int
+        let direction: Double
+
+        func position(at elapsed: TimeInterval) -> Double {
+            Double(target) + direction * (motion.position(at: elapsed) - 1)
+        }
+    }
+
+    private struct Selection {
+        let space: UInt64
+        let deadline: TimeInterval
     }
 
     private let currentSpace: (String) -> UInt64?
@@ -175,7 +194,7 @@ final class WorkspaceAnimator {
     private let selectSpace: (String, UInt64) -> Bool
     private var stage: Stage?
     private var release: Release?
-    private var selectionDeadline: TimeInterval?
+    private var selection: Selection?
     private var unconfirmedSelection: WorkspaceRoute?
     private var timer: Timer?
     private var isClearing = false
@@ -193,32 +212,45 @@ final class WorkspaceAnimator {
         self.selectSpace = selectSpace
     }
 
-    var isSettling: Bool { release != nil || selectionDeadline != nil }
+    var isSettling: Bool { release != nil || selection != nil }
     var isReleasing: Bool { release != nil }
 
-    func interrupt(in layout: DesktopLayout, direction: Int) -> Interruption? {
-        guard let stage, let release else { return nil }
-        let stagedDirection = stage.route.width > 0 ? 1 : -1
-        let settlingDirection = release.committing ? stagedDirection : -stagedDirection
-        guard direction == -settlingDirection, layout.route(direction: stagedDirection) == stage.route else { return nil }
+    func continueMotion(in layout: DesktopLayout, direction: Int) -> Continuation? {
+        guard let stage, let release, let workspace = layout.workspace, direction == 1 || direction == -1 else { return nil }
+        let axis = stage.route.width > 0 ? 1 : -1
+        guard layout.route(direction: axis) == stage.route else { return nil }
+        for (offset, space) in stage.spaces {
+            let index = layout.index + offset * axis
+            guard layout.spaceIDs.indices.contains(index), layout.spaceIDs[index] == space,
+                  workspace.ordinarySpaces.contains(space) else { return nil }
+        }
 
+        // Successive inputs step from the intended desktop while drawing from the current position.
+        let target = release.target + axis * direction
+        let index = layout.index + target * axis
+        guard layout.spaceIDs.indices.contains(index),
+              workspace.ordinarySpaces.contains(layout.spaceIDs[index]) else { return nil }
+        stage.spaces[target] = layout.spaceIDs[index]
+        let lower = Double(stage.spaces.keys.min() ?? 0)
+        let upper = Double(stage.spaces.keys.max() ?? 0)
         timer?.invalidate()
         timer = nil
         self.release = nil
-        return Interruption(route: stage.route, position: stage.position, wasCommitting: release.committing)
+        return Continuation(stageID: stage.id, position: stage.position, previousTarget: release.target,
+                            target: target, direction: Double(axis), bounds: lower...upper)
     }
 
     func prepareForInput() -> Bool {
         guard !isClearing else { return false }
-        if let release { finish(committing: release.committing) }
-        if selectionDeadline != nil { resolveSelection() }
-        guard selectionDeadline == nil, !isClearing else { return false }
+        if let release { finish(at: release.target) }
+        if selection != nil { resolveSelection() }
+        guard selection == nil, !isClearing else { return false }
         reset()
         return true
     }
 
     func drag(_ route: WorkspaceRoute, to position: Double) -> Bool {
-        guard selectionDeadline == nil, !isClearing, unconfirmedSelection?.display != route.display else { return false }
+        guard selection == nil, !isClearing, unconfirmedSelection?.display != route.display else { return false }
         if stage?.route != route {
             reset()
             guard currentSpace(route.display) == route.origin else { return false }
@@ -229,6 +261,15 @@ final class WorkspaceAnimator {
             }
             stage = Stage(route: route)
         }
+        return drag(to: position)
+    }
+
+    func drag(_ continuation: Continuation, progress: Double) {
+        guard stage?.id == continuation.stageID else { return }
+        _ = drag(to: continuation.position(for: progress))
+    }
+
+    private func drag(to position: Double) -> Bool {
         let id = stage?.id
         guard draw(position) else {
             if stage?.id == id { reset() }
@@ -237,21 +278,32 @@ final class WorkspaceAnimator {
         return true
     }
 
-    func settle(speed: Double, committing: Bool, pacing: WorkspacePacing, accelerateReturn: Bool,
-                usingReturnTiming: Bool? = nil) {
+    func settle(speed: Double, committing: Bool, pacing: WorkspacePacing, accelerateReturn: Bool) {
+        settle(at: committing ? 1 : 0, speed: speed, pacing: pacing,
+               returning: !committing, accelerateReturn: accelerateReturn)
+    }
+
+    func settle(_ continuation: Continuation, speed: Double, completing: Bool,
+                pacing: WorkspacePacing, accelerateReturn: Bool) {
+        guard stage?.id == continuation.stageID else { return }
+        let target = completing ? continuation.target : continuation.previousTarget
+        settle(at: target, speed: speed, pacing: pacing, returning: !completing, accelerateReturn: accelerateReturn)
+    }
+
+    private func settle(at target: Int, speed: Double, pacing: WorkspacePacing,
+                        returning: Bool, accelerateReturn: Bool) {
         guard let stage else { return }
-        let returning = usingReturnTiming ?? !committing
+        let distance = Double(target) - stage.position
         let scale = pacing.scale(forReturning: returning, accelerateReturn: accelerateReturn)
-        let motion = WorkspaceMotion(from: stage.position, speed: speed, returning: !committing,
+        let motion = WorkspaceMotion(from: 1 - abs(distance), speed: speed, returning: false,
                                      proMotionBlend: pacing.proMotionBlend)
         let timing = pacing.timings.timing(forReturning: returning)
         release = Release(motion: WorkspaceRelease(motion: motion, scale: scale, timing: timing),
                           started: ProcessInfo.processInfo.systemUptime, interval: pacing.interval,
-                          committing: committing)
+                          target: target, direction: distance < 0 ? -1 : 1)
         let timer = Timer(timeInterval: pacing.interval, repeats: true) { [weak self] _ in self?.advance() }
         self.timer = timer
         RunLoop.main.add(timer, forMode: .common)
-        // Submit the first visible release frame in the input callback.
         advance()
     }
 
@@ -267,57 +319,76 @@ final class WorkspaceAnimator {
 
     func reset() {
         if let stage {
-            let current = currentSpace(stage.route.display) ?? (selectionDeadline == nil ? stage.route.origin : nil)
+            let current = currentSpace(stage.route.display) ?? (selection == nil ? stage.route.origin : nil)
             _ = clear(stage, current: current)
         }
     }
 
     private func draw(_ position: Double) -> Bool {
-        guard let stage else { return false }
+        guard let stage, position.isFinite else { return false }
         if stage.position == position { return true }
-        let route = stage.route
-        let originOffset = -route.width * position
-        let destinationOffset = route.width * (1 - position)
+        let lower = Int(floor(position))
+        let upper = Int(ceil(position))
         // Fill the part of the display the other desktop is about to uncover.
-        let moved = position > stage.position
-            ? positionSpace(route.destination, destinationOffset) && positionSpace(route.origin, originOffset)
-            : positionSpace(route.origin, originOffset) && positionSpace(route.destination, destinationOffset)
-        guard moved, self.stage?.id == stage.id else { return false }
-        self.stage?.position = position
+        let visible = lower == upper ? [lower] : position > stage.position ? [upper, lower] : [lower, upper]
+        for index in visible {
+            let offset = stage.route.width * (Double(index) - position)
+            guard let space = stage.spaces[index], positionSpace(space, offset) else { return false }
+            if !stage.shown.contains(index) {
+                guard showSpace(space, true) else {
+                    _ = positionSpace(space, 0)
+                    return false
+                }
+                stage.shown.insert(index)
+            }
+            guard self.stage === stage else { return false }
+        }
+
+        // Keep the selected desktop offscreen until WindowServer accepts the final selection.
+        if !visible.contains(0), abs(stage.position) < 1 {
+            let offset = position > 0 ? -stage.route.width : stage.route.width
+            guard positionSpace(stage.route.origin, offset) else { return false }
+        }
+        for index in stage.shown.sorted() where index != 0 && !visible.contains(index) {
+            guard let space = stage.spaces[index], showSpace(space, false) else { return false }
+            guard positionSpace(space, 0) else { return false }
+            stage.shown.remove(index)
+        }
+        guard self.stage === stage else { return false }
+        stage.position = position
         return true
     }
 
     private func advance() {
-        if selectionDeadline != nil {
+        if selection != nil {
             resolveSelection()
             return
         }
         guard let release, let stage else { return }
         let elapsed = ProcessInfo.processInfo.systemUptime - release.started
         if elapsed >= release.motion.duration {
-            finish(committing: release.committing)
-        } else if !draw(release.motion.position(at: elapsed + release.interval)), self.stage?.id == stage.id {
+            finish(at: release.target)
+        } else if !draw(release.position(at: elapsed + release.interval)), self.stage === stage {
             reset()
         }
     }
 
-    private func finish(committing: Bool) {
-        guard committing, let stage else {
+    private func finish(at target: Int) {
+        guard let stage, let space = stage.spaces[target], target != 0 else {
             reset()
             return
         }
-        let drawn = draw(1)
-        guard self.stage?.id == stage.id, selectionDeadline == nil else { return }
+        let drawn = draw(Double(target))
+        guard self.stage === stage, selection == nil else { return }
         guard drawn else {
             reset()
             return
         }
-        let route = stage.route
         release = nil
-        selectionDeadline = ProcessInfo.processInfo.systemUptime + 0.10
-        guard selectSpace(route.display, route.destination) else {
-            if self.stage?.id == stage.id {
-                selectionDeadline = nil
+        selection = Selection(space: space, deadline: ProcessInfo.processInfo.systemUptime + 0.10)
+        guard selectSpace(stage.route.display, space) else {
+            if self.stage === stage {
+                selection = nil
                 reset()
             }
             return
@@ -326,44 +397,43 @@ final class WorkspaceAnimator {
     }
 
     private func resolveSelection() {
-        guard let stage, let deadline = selectionDeadline else { return }
+        guard let stage, let selection else { return }
         let current = currentSpace(stage.route.display)
-        if current == stage.route.destination || ProcessInfo.processInfo.systemUptime >= deadline {
+        if current == selection.space || ProcessInfo.processInfo.systemUptime >= selection.deadline {
             _ = clear(stage, current: current)
         }
     }
 
     private func clear(_ stage: Stage, current reported: UInt64?) -> Bool {
-        // An acknowledgement can be delivered while another callback reads the active desktop.
-        guard self.stage?.id == stage.id else { return false }
+        guard self.stage === stage else { return false }
         isClearing = true
         defer {
             isClearing = false
             handoffFinished?()
         }
-        let wasSelecting = selectionDeadline != nil
-        // A late selection can still arrive. Release our transforms and leave switching to macOS
-        // until there is a new active desktop on this display.
-        if wasSelecting, reported == nil || reported == stage.route.origin {
+        // A late selection can still arrive. Give macOS ownership until the active desktop is known.
+        if selection != nil, reported == nil || reported == stage.route.origin {
             unconfirmedSelection = stage.route
         }
-        let current = wasSelecting && reported != stage.route.destination ? nil : reported
+        let current = selection != nil && reported != selection?.space ? nil : reported
         timer?.invalidate()
         timer = nil
         release = nil
-        selectionDeadline = nil
+        selection = nil
         self.stage = nil
-        let route = stage.route
-        if let current, current == route.origin || current == route.destination {
-            let previous = current == route.origin ? route.destination : route.origin
-            if positionSpace(current, 0), showSpace(current, true) {
-                _ = showSpace(previous, false)
+
+        let shown = stage.shown.sorted().compactMap { stage.spaces[$0] }
+        if let current, shown.contains(current) {
+            let covered = positionSpace(current, 0) && showSpace(current, true)
+            for previous in shown where previous != current {
+                if covered { _ = showSpace(previous, false) }
+                _ = positionSpace(previous, 0)
             }
-            _ = positionSpace(previous, 0)
         } else {
-            _ = positionSpace(route.origin, 0)
-            _ = positionSpace(route.destination, 0)
-            if current != nil { _ = showSpace(route.destination, false) }
+            for space in shown {
+                _ = positionSpace(space, 0)
+                if current != nil, space != stage.route.origin { _ = showSpace(space, false) }
+            }
         }
         return true
     }

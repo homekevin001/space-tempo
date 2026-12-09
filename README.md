@@ -4,6 +4,8 @@ Space Tempo 是一个调节 macOS 桌面切换节奏的菜单栏应用。正常�
 
 使用触控板横滑或 Control＋左右方向键切换桌面。高级设置可以调节收尾曲线、选择界面语言和隐藏菜单栏图标。隐藏后，从「应用程序」重新打开 Space Tempo 可以回到设置。
 
+<img src="docs/settings.png" alt="Space Tempo 设置首页" width="464">
+
 ## 安装
 
 从 [Releases](https://github.com/homekevin001/space-tempo/releases/latest) 下载 DMG，将其中的 Space Tempo 拖到 Applications。初次启用调速时，按应用内提示开启辅助功能权限。快捷键调速也需要输入监控权限。

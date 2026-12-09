@@ -89,11 +89,23 @@ final class SpaceInventory {
             .flatMap { ($0 as? NSNumber)?.uint64Value }
     }
 
+    static func workspaceDisplay(in displays: ArraySlice<CGDirectDisplayID>,
+                                 mirrorSource: (CGDirectDisplayID) -> CGDirectDisplayID) -> CGDirectDisplayID? {
+        let sources = Set(displays.map { display in
+            let source = mirrorSource(display)
+            return source == kCGNullDirectDisplay ? display : source
+        })
+        return sources.count == 1 ? sources.first : nil
+    }
+
     func read(at point: CGPoint) -> DesktopLayout? {
-        var display = CGDirectDisplayID()
         var matches: UInt32 = 0
-        guard CGGetDisplaysWithPoint(point, 1, &display, &matches) == .success, matches == 1,
-              CGDisplayIsActive(display) != 0, CGDisplayIsInMirrorSet(display) == 0,
+        guard CGGetDisplaysWithPoint(point, 0, nil, &matches) == .success, matches > 0 else { return nil }
+        var hits = [CGDirectDisplayID](repeating: kCGNullDirectDisplay, count: Int(matches))
+        guard CGGetDisplaysWithPoint(point, matches, &hits, &matches) == .success,
+              Int(matches) <= hits.count,
+              let display = Self.workspaceDisplay(in: hits.prefix(Int(matches)), mirrorSource: CGDisplayMirrorsDisplay),
+              CGDisplayIsActive(display) != 0,
               let uuid = CGDisplayCreateUUIDFromDisplayID(display)?.takeRetainedValue(),
               let key = CFUUIDCreateString(nil, uuid) as String?,
               let displays = displayRecords()

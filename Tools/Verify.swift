@@ -60,6 +60,7 @@ struct Verify {
         verifyWorkspaceMotion()
         verifyWorkspaceHandoff()
         verifyCustomTiming()
+        verifyDisplayRouting()
         let middle = DesktopLayout(bounds: .zero, index: 1, spaceIDs: [2, 3, 4], refreshRate: 60)
         require(middle.neighbor(for: 0.5) == 4 && middle.neighbor(for: -0.5) == 2, "middle desktop neighbors")
         let edge = DesktopLayout(bounds: .zero, index: 0, spaceIDs: [2, 3, 4], refreshRate: 60)
@@ -69,6 +70,18 @@ struct Verify {
         require(rightEdge.isPastEdge(0.5) && !rightEdge.isPastEdge(-0.5), "outward and inward motion at the right edge")
         require(!rightEdge.isPastEdge(0) && !rightEdge.isPastEdge(.infinity) &&
                 !middle.isPastEdge(0.5), "only real outward movement at an edge is constrained")
+    }
+
+    private static func verifyDisplayRouting() {
+        let mirrorSource: (CGDirectDisplayID) -> CGDirectDisplayID = { $0 == 2 ? 1 : kCGNullDirectDisplay }
+        require(SpaceInventory.workspaceDisplay(in: [2, 1], mirrorSource: mirrorSource) == 1,
+                "the built-in display and its mirror share the source workspace")
+        require(SpaceInventory.workspaceDisplay(in: [2], mirrorSource: mirrorSource) == 1,
+                "a hit on only the mirror still selects its source workspace")
+        require(SpaceInventory.workspaceDisplay(in: [5], mirrorSource: mirrorSource) == 5,
+                "an extended display keeps its own workspace")
+        require(SpaceInventory.workspaceDisplay(in: [1, 2, 5], mirrorSource: mirrorSource) == nil,
+                "overlap between distinct workspaces remains ambiguous")
     }
 
     private static func verifyCustomTiming() {

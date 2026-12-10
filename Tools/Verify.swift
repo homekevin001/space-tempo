@@ -192,12 +192,14 @@ struct Verify {
         }
 
         let route = WorkspaceRoute(display: "Main", origin: 1, destination: 2, width: 100)
+        let otherRoute = WorkspaceRoute(display: "Other", origin: 10, destination: 11, width: 100)
         var current: UInt64? = route.origin
+        var otherCurrent = otherRoute.origin
         var operations: [Operation] = []
         var completed = 0
         var selectionObserver: (() -> Void)?
         let animator = WorkspaceAnimator(
-            currentSpace: { _ in current },
+            currentSpace: { $0 == otherRoute.display ? otherCurrent : current },
             positionSpace: { space, offset in
                 operations.append(.position(space, offset))
                 return true
@@ -214,6 +216,12 @@ struct Verify {
         )
         animator.handoffFinished = { completed += 1 }
         let pacing = WorkspacePacing(settings: SwipeSettings(), refreshRate: 120)!
+        func waitForHandoffs(_ count: Int) {
+            let deadline = Date(timeIntervalSinceNow: 0.5)
+            while completed < count && Date() < deadline {
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+            }
+        }
 
         require(animator.drag(route, to: 0.5), "an eligible desktop can stage a swipe")
         require(Array(operations.suffix(2)) == [.position(2, 50), .position(1, -50)],
@@ -242,20 +250,31 @@ struct Verify {
         require(animator.drag(route, to: 0.5), "the original desktop can start another transition")
         animator.settle(speed: 2, committing: true, pacing: pacing, accelerateReturn: true)
         require(!animator.prepareForInput(), "a second selection can remain unconfirmed")
-        let deadline = Date(timeIntervalSinceNow: 0.5)
-        while completed < 2 && Date() < deadline {
-            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
-        }
+        waitForHandoffs(2)
         require(completed == 2 && animator.prepareForInput(),
                 "a missing confirmation cannot block later input indefinitely")
         require(Array(operations.suffix(2)) == [.position(1, 0), .position(2, 0)] &&
                 !operations.contains(.show(2, false)),
                 "a late selection can still display its destination after a timeout")
         require(!animator.drag(route, to: 0.3), "further input stays native while selection is unconfirmed")
+
+        require(animator.drag(otherRoute, to: 0.5), "an unresolved selection does not block a different display")
+        animator.settle(speed: 2, committing: true, pacing: pacing, accelerateReturn: true)
+        require(!animator.prepareForInput(), "the other display can have an outstanding selection too")
+        waitForHandoffs(3)
+        require(completed == 3 && !animator.drag(otherRoute, to: 0.3) && !animator.drag(route, to: 0.3),
+                "both displays stay native when both selections are unconfirmed")
+
         current = route.destination
         _ = animator.activeSpaceDidChange()
         let reverse = WorkspaceRoute(display: "Main", origin: 2, destination: 1, width: -100)
         require(animator.drag(reverse, to: 0.3), "a confirmed desktop change allows shared motion again")
+        animator.reset()
+        require(!animator.drag(otherRoute, to: 0.3), "one display's confirmation does not clear the other")
+        otherCurrent = otherRoute.destination
+        _ = animator.activeSpaceDidChange()
+        let otherReverse = WorkspaceRoute(display: "Other", origin: 11, destination: 10, width: -100)
+        require(animator.drag(otherReverse, to: 0.3), "the second display can animate after its own confirmation")
         animator.reset()
 
         current = route.origin
@@ -429,7 +448,8 @@ struct Verify {
         legacySettings.setTempo(TempoSelection.standard)
         require(legacySettings.profile(for: .ended) == .standard, "the slider replaces an ineffective legacy curve")
         legacySettings.setCustomProfile(true)
-        require(legacySettings.finish.points == [0, 0, 0, 0], "the prior custom curve remains recoverable")
+        require(legacySettings.usesLegacyProfile && legacySettings.profile(for: .ended)?.points == [0, 0, 0, 0],
+                "turning customization back on restores the active legacy curve")
     }
 
     private static func verifyCapture() {
@@ -459,8 +479,9 @@ struct Verify {
             }
             require(payload.sender == dataset[gesture], "sender continuity for sample \(gesture)")
             let profile: ReleaseProfile = swipe.phase == .cancelled ? .standardReturn : .standard
-            let modified = swipe.applying(profile, payload: payload)
-            guard let modified, let updated = DockSwipe(modified), let updatedPayload = updated.payload(),
+            guard let expected = profile.velocity(phase: swipe.phase, progress: swipe.progress, original: swipe.velocity),
+                  let modified = swipe.replacingVelocity(with: expected, payload: payload),
+                  let updated = DockSwipe(modified), let updatedPayload = updated.payload(),
                   let dataAfter = modified.data as Data? else {
                 require(false, "rebuilt sample \(gesture)")
                 return
@@ -468,7 +489,6 @@ struct Verify {
             require(updated.phase == swipe.phase, "phase preserved for sample \(gesture)")
             require(updated.progress == swipe.progress, "progress preserved for sample \(gesture)")
             require(updatedPayload.sender == payload.sender, "device preserved for sample \(gesture)")
-            let expected = profile.velocity(phase: swipe.phase, progress: swipe.progress, original: swipe.velocity)
             require(updated.velocity == expected && updated.velocity.sign == swipe.velocity.sign, "velocity for sample \(gesture)")
             require(dataAfter.count == data.count, "event size for sample \(gesture)")
             require(modified.timestamp == event.timestamp && modified.location == event.location, "position and time for sample \(gesture)")
@@ -505,7 +525,8 @@ struct Verify {
 
             for _ in 0..<50 {
                 let start = DispatchTime.now().uptimeNanoseconds
-                require(swipe.payload().flatMap { swipe.applying(profile, payload: $0) } != nil, "repeatable replacement")
+                require(swipe.payload().flatMap { swipe.replacingVelocity(with: expected, payload: $0) } != nil,
+                        "repeatable replacement")
                 timings.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000)
             }
         }

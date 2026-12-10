@@ -33,11 +33,6 @@ struct DockSwipe {
         return payload
     }
 
-    func applying(_ profile: ReleaseProfile, payload: SwipePayload) -> CGEvent? {
-        guard let speed = profile.velocity(phase: phase, progress: progress, original: velocity) else { return nil }
-        return replacingVelocity(with: speed, payload: payload)
-    }
-
     func replacingVelocity(with target: Double, payload: SwipePayload) -> CGEvent? {
         let speed = (target * 65_536).rounded(.towardZero) / 65_536
         let x = velocity

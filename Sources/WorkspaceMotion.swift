@@ -207,7 +207,7 @@ final class WorkspaceAnimator {
     private var stage: Stage?
     private var release: Release?
     private var selection: Selection?
-    private var unconfirmedSelection: WorkspaceRoute?
+    private var unconfirmedOrigins: [String: UInt64] = [:]
     private var timer: Timer?
     private var displayLink: CADisplayLink?
     private var isClearing = false
@@ -264,7 +264,7 @@ final class WorkspaceAnimator {
     }
 
     func drag(_ route: WorkspaceRoute, to position: Double) -> Bool {
-        guard selection == nil, !isClearing, unconfirmedSelection?.display != route.display else { return false }
+        guard selection == nil, !isClearing, unconfirmedOrigins[route.display] == nil else { return false }
         if stage?.route != route {
             reset()
             guard currentSpace(route.display) == route.origin else { return false }
@@ -354,9 +354,8 @@ final class WorkspaceAnimator {
     }
 
     func activeSpaceDidChange() -> Bool {
-        if let pending = unconfirmedSelection,
-           let current = currentSpace(pending.display), current != pending.origin {
-            unconfirmedSelection = nil
+        unconfirmedOrigins = unconfirmedOrigins.filter { display, origin in
+            (currentSpace(display) ?? origin) == origin
         }
         guard let stage, let current = currentSpace(stage.route.display) else { return false }
         guard current != stage.route.origin else { return false }
@@ -462,7 +461,7 @@ final class WorkspaceAnimator {
         }
         // A late selection can still arrive. Give macOS ownership until the active desktop is known.
         if selection != nil, reported == nil || reported == stage.route.origin {
-            unconfirmedSelection = stage.route
+            unconfirmedOrigins[stage.route.display] = stage.route.origin
         }
         let current = selection != nil && reported != selection?.space ? nil : reported
         stopFrames()

@@ -141,9 +141,9 @@ struct SwipeSettings: Codable, Equatable {
         if enabled && !selection.hasCustomProfile {
             finish = selection.profile(for: .ended)
             cancel = selection.profile(for: .cancelled)
+            timingCurves = timingCurves ?? ReleaseTimingCurves()
             selection.hasCustomProfile = true
         }
-        if enabled && !selection.custom && timingCurves == nil { timingCurves = ReleaseTimingCurves() }
         selection.custom = enabled
         tempo = selection
     }

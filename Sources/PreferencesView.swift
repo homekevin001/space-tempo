@@ -220,13 +220,13 @@ struct PreferencesView: View {
         let held = WorkspaceMotion.dragPosition(progress)
         let blend = settings.canAdjustWorkspace ? WorkspacePacing.blend(at: settings.tempoLevel) : 0
         let motion = WorkspaceMotion(from: held, speed: 0.94 * speed, returning: returning, proMotionBlend: blend)
-        let display = (NSScreen.main?.deviceDescription[.init("NSScreenNumber")] as? NSNumber)?.uint32Value
-        let rate = display.flatMap { CGDisplayCopyDisplayMode($0)?.refreshRate } ?? ReleaseCalibration.referenceRate
         let scale: Double
         if settings.canAdjustWorkspace {
             let presetScale = WorkspacePacing.scale(at: settings.tempoLevel)
             scale = returning && !settings.accelerateCancel ? max(1, presetScale) : presetScale
         } else {
+            let display = (NSScreen.main?.deviceDescription[.init("NSScreenNumber")] as? NSNumber)?.uint32Value
+            let rate = display.flatMap { CGDisplayCopyDisplayMode($0)?.refreshRate } ?? ReleaseCalibration.referenceRate
             let phase: SwipePhase = returning ? .cancelled : .ended
             let nativeSpeed = returning ? -speed : speed
             let adjusted = settings.releaseVelocity(phase: phase, progress: progress,

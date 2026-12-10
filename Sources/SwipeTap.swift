@@ -12,7 +12,13 @@ final class SwipeTap {
         let started: UInt64
         let route: NativeRoute
         var layout: DesktopLayout?
-        var sawMotion = false
+        var lastDirection: Double = 0
+    }
+
+    private struct NativeHandoff {
+        let bounds: CGRect
+        var expires: TimeInterval
+        var shortcutOrigin: UInt64?
     }
 
     private struct WorkspaceGesture {
@@ -35,7 +41,7 @@ final class SwipeTap {
         return animator
     }()
     private var tracking: NativeTracking?
-    private var nativeHandoff: (bounds: CGRect, expires: TimeInterval)?
+    private var nativeHandoffs: [String: NativeHandoff] = [:]
     private var gesture: WorkspaceGesture?
     private var deferredEvents: [CGEvent] = []
     private var deferredGestureSender: UInt64?
@@ -117,7 +123,7 @@ final class SwipeTap {
 
     func invalidateTracking() {
         tracking = nil
-        nativeHandoff = nil
+        nativeHandoffs.removeAll()
         abandonGesture()
         if let deferredGestureSender { abandonedSender = deferredGestureSender }
         deferredGestureSender = nil
@@ -255,7 +261,10 @@ final class SwipeTap {
         let direction = Int(tempoSpaceShortcutDirection(event))
         guard direction != 0 else { return false }
         if nativeOwnsInput(at: event.location) {
-            if let bounds = nativeHandoff?.bounds, bounds.contains(event.location) { keepNativeHandoff(in: bounds) }
+            if event.getIntegerValueField(.keyboardEventAutorepeat) != 0 { return true }
+            if let layout = inventory?.read(at: event.location), layout.neighbor(for: Double(direction)) != nil {
+                keepNativeHandoff(in: layout, shortcutOrigin: layout.spaceIDs[layout.index])
+            }
             return false
         }
         if animator.isSettling, event.getIntegerValueField(.keyboardEventAutorepeat) != 0 { return true }
@@ -393,13 +402,21 @@ final class SwipeTap {
 
     private func nativeOwnsInput(at point: CGPoint) -> Bool {
         if let tracking, tracking.route != .fallback, tracking.layout?.bounds.contains(point) == true { return true }
-        guard let nativeHandoff, ProcessInfo.processInfo.systemUptime < nativeHandoff.expires else { return false }
-        return nativeHandoff.bounds.contains(point)
+        let now = ProcessInfo.processInfo.systemUptime
+        return nativeHandoffs.values.contains { now < $0.expires && $0.bounds.contains(point) }
     }
 
-    private func keepNativeHandoff(in bounds: CGRect) {
-        // Dock can still be animating after the physical gesture ends.
-        nativeHandoff = (bounds, ProcessInfo.processInfo.systemUptime + 1)
+    private func keepNativeHandoff(in layout: DesktopLayout, rebound: Bool = false, shortcutOrigin: UInt64? = nil) {
+        guard let display = layout.workspace?.identifier else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        nativeHandoffs = nativeHandoffs.filter { now < $0.value.expires }
+        let previous = nativeHandoffs[display]
+        // A shortcut forwarded from the same Space may be ignored while Dock is still moving.
+        if let shortcutOrigin, previous?.shortcutOrigin == shortcutOrigin { return }
+        // An edge rebound has a shorter tail than a transition to another Space.
+        let expires = now + (rebound ? 0.4 : 1)
+        nativeHandoffs[display] = NativeHandoff(bounds: layout.bounds, expires: max(previous?.expires ?? now, expires),
+                                               shortcutOrigin: shortcutOrigin ?? previous?.shortcutOrigin)
     }
 
     private func beginNative(_ event: CGEvent, sender: UInt64, layout: DesktopLayout? = nil,
@@ -421,18 +438,20 @@ final class SwipeTap {
         case .began:
             break
         case .changed:
-            guard let tracking, swipe.progress.isFinite else { return original }
-            if !tracking.sawMotion, swipe.progress != 0 {
+            guard let tracking, swipe.progress.isFinite, swipe.progress != 0 else { return original }
+            let direction: Double = swipe.progress > 0 ? 1 : -1
+            if tracking.lastDirection != direction {
                 guard swipe.payload()?.sender == tracking.sender else { return original }
-                self.tracking?.sawMotion = true
+                self.tracking?.lastDirection = direction
             }
         case .ended, .cancelled:
             guard let tracking, let payload = swipe.payload(), payload.sender == tracking.sender else { return original }
             self.tracking = nil
-            if tracking.route != .fallback, let layout = tracking.layout {
-                keepNativeHandoff(in: layout.bounds)
+            let releaseProgress = swipe.progress == 0 ? tracking.lastDirection : swipe.progress
+            if tracking.route != .fallback, releaseProgress != 0, let layout = tracking.layout {
+                keepNativeHandoff(in: layout, rebound: layout.isPastEdge(releaseProgress))
             }
-            guard tracking.route != .edge, tracking.sawMotion, let layout = tracking.layout,
+            guard tracking.route != .edge, tracking.lastDirection != 0, let layout = tracking.layout,
                   event.timestamp > tracking.started, event.timestamp - tracking.started <= 10_000_000_000,
                   layout.bounds.contains(event.location), layout.neighbor(for: swipe.progress) != nil,
                   settings.usesLegacyProfile ||

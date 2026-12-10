@@ -22,7 +22,9 @@ bash build.sh "$PWD/Space Tempo.app"
 
 使用 macOS 26 或更新的 SDK 构建可采用新版系统控件外观。使用 `.zip` 作为目标后缀可生成 ZIP。生成拖放式 DMG 需要在构建用的 Python 环境安装 `dmgbuild`。
 
-GitHub Actions 在提交与拉取请求时检查节奏参数、动画曲线和桌面路由，并生成 Apple 芯片版 DMG。可在主分支的 Run workflow 中选择构建环境。正式发布使用对应主分支提交的版本标签，并附上已经在本机验证的同一个 DMG。
+GitHub Actions 在提交与拉取请求时检查节奏参数、动画曲线和桌面路由，并生成 Apple 芯片版 DMG。可在主分支的 Run workflow 中选择构建环境。
+
+试用构建沿用下一正式版本号，每次递增 `CFBundleVersion`。正式版使用对应主分支提交的版本标签，并附上经过实机验证的同一个 DMG。
 
 ## 反馈
 

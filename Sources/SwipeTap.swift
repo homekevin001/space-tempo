@@ -351,9 +351,8 @@ final class SwipeTap {
             return handleNativeSwipe(swipe)
         }
         if let direction = gesture.direction, let pacing = gesture.pacing {
-            let signedProgress = swipe.progress * Double(direction)
+            let completes = swipe.phase.completes(progressTowardDestination: swipe.progress * Double(direction))
             let rawSpeed = swipe.velocity.isFinite ? swipe.velocity * Double(direction) : 0
-            let completes = WorkspaceMotion.completesSwipe(phase: swipe.phase, progress: signedProgress, velocity: rawSpeed)
             let speed = 0.94 * max(0, completes ? rawSpeed : -rawSpeed)
             if let continuation = gesture.continuation {
                 animator.settle(continuation, speed: speed, completing: completes,

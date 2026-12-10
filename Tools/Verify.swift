@@ -74,18 +74,16 @@ struct Verify {
     }
 
     private static func verifySwipeReleaseDecision() {
-        require(WorkspaceMotion.completesSwipe(phase: .ended, progress: 0.18, velocity: 4),
-                "a short swipe can continue with forward momentum")
-        require(WorkspaceMotion.completesSwipe(phase: .ended, progress: 0.33, velocity: 0),
-                "a deliberate long drag can complete at rest")
-        require(!WorkspaceMotion.completesSwipe(phase: .ended, progress: 0.24, velocity: 1),
-                "a slow short drag returns")
-        require(!WorkspaceMotion.completesSwipe(phase: .ended, progress: 0.45, velocity: -3),
-                "motion back toward the origin is considered before committing")
-        require(!WorkspaceMotion.completesSwipe(phase: .cancelled, progress: 0.45, velocity: 6),
-                "the system's cancellation is respected")
-        require(!WorkspaceMotion.completesSwipe(phase: .ended, progress: 0.02, velocity: 10),
-                "movement inside the initial dead zone keeps the current desktop")
+        require(SwipePhase.ended.completes(progressTowardDestination: 0.109),
+                "macOS can complete a brief swipe with little travel")
+        require(!SwipePhase.cancelled.completes(progressTowardDestination: 0.173),
+                "a short held swipe follows the native cancellation")
+        require(!SwipePhase.cancelled.completes(progressTowardDestination: 0.70),
+                "a native cancellation returns even after a longer drag")
+        require(!SwipePhase.ended.completes(progressTowardDestination: -0.117) &&
+                !SwipePhase.ended.completes(progressTowardDestination: 0) &&
+                !SwipePhase.ended.completes(progressTowardDestination: .infinity),
+                "a completed gesture must lead to the staged desktop")
     }
 
     private static func verifyDisplayRouting() {

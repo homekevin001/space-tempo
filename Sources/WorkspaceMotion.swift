@@ -115,14 +115,6 @@ struct WorkspaceMotion {
         min(1, max(0, 0.94 * abs(progress) - 0.035))
     }
 
-    static func completesSwipe(phase: SwipePhase, progress: Double, velocity: Double) -> Bool {
-        guard phase == .ended, progress.isFinite, velocity.isFinite,
-              progress > 0, dragPosition(progress) > 0 else { return false }
-        // Use the release curve's damping to estimate where the gesture would coast.
-        let projected = progress + velocity * referenceStep / (1 - velocityRetention)
-        return projected >= 0.33
-    }
-
     var duration: TimeInterval {
         guard let proMotion else { return reference.duration }
         return reference.duration + (proMotion.duration - reference.duration) * proMotionBlend

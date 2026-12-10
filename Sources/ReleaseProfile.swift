@@ -5,6 +5,10 @@ enum SwipePhase: Int64 {
     case changed = 2
     case ended = 4
     case cancelled = 8
+
+    func completes(progressTowardDestination: Double) -> Bool {
+        self == .ended && progressTowardDestination.isFinite && progressTowardDestination > 0
+    }
 }
 
 struct ReleaseProfile: Codable, Equatable {

@@ -58,6 +58,7 @@ struct Verify {
         verifyTempo()
         verifyReleasePace()
         verifyWorkspaceMotion()
+        verifySwipeReleaseDecision()
         verifyWorkspaceHandoff()
         verifyCustomTiming()
         verifyDisplayRouting()
@@ -70,6 +71,21 @@ struct Verify {
         require(rightEdge.isPastEdge(0.5) && !rightEdge.isPastEdge(-0.5), "outward and inward motion at the right edge")
         require(!rightEdge.isPastEdge(0) && !rightEdge.isPastEdge(.infinity) &&
                 !middle.isPastEdge(0.5), "only real outward movement at an edge is constrained")
+    }
+
+    private static func verifySwipeReleaseDecision() {
+        require(WorkspaceMotion.completesSwipe(phase: .ended, progress: 0.18, velocity: 4),
+                "a short swipe can continue with forward momentum")
+        require(WorkspaceMotion.completesSwipe(phase: .ended, progress: 0.33, velocity: 0),
+                "a deliberate long drag can complete at rest")
+        require(!WorkspaceMotion.completesSwipe(phase: .ended, progress: 0.24, velocity: 1),
+                "a slow short drag returns")
+        require(!WorkspaceMotion.completesSwipe(phase: .ended, progress: 0.45, velocity: -3),
+                "motion back toward the origin is considered before committing")
+        require(!WorkspaceMotion.completesSwipe(phase: .cancelled, progress: 0.45, velocity: 6),
+                "the system's cancellation is respected")
+        require(!WorkspaceMotion.completesSwipe(phase: .ended, progress: 0.02, velocity: 10),
+                "movement inside the initial dead zone keeps the current desktop")
     }
 
     private static func verifyDisplayRouting() {
@@ -164,9 +180,9 @@ struct Verify {
                 "both release directions settle on their desktop")
         let layout = DesktopLayout(bounds: CGRect(x: 0, y: 0, width: 100, height: 100), index: 1,
                                    spaceIDs: [2, 3, 4], refreshRate: 120,
-                                   workspace: WorkspaceDisplay(identifier: "Main", ordinarySpaces: [3, 4]))
-        require(layout.route(direction: 1) == WorkspaceRoute(display: "Main", origin: 3, destination: 4, width: 100),
-                "ordinary adjacent desktops use the workspace animation")
+                                   workspace: WorkspaceDisplay(identifier: "Main", ordinarySpaces: [3, 4], displayID: 123))
+        require(layout.route(direction: 1) == WorkspaceRoute(display: "Main", origin: 3, destination: 4, width: 100, displayID: 123),
+                "ordinary adjacent desktops use the screen attached to their route")
         require(layout.route(direction: -1) == nil, "a fullscreen neighbor stays native")
     }
 

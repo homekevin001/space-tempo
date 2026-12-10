@@ -5,6 +5,7 @@ import Foundation
 struct WorkspaceDisplay {
     let identifier: String
     let ordinarySpaces: Set<UInt64>
+    var displayID: CGDirectDisplayID? = nil
 }
 
 struct WorkspaceRoute: Equatable {
@@ -12,6 +13,7 @@ struct WorkspaceRoute: Equatable {
     let origin: UInt64
     let destination: UInt64
     let width: Double
+    var displayID: CGDirectDisplayID? = nil
 }
 
 struct DesktopLayout {
@@ -42,7 +44,7 @@ struct DesktopLayout {
         guard workspace.ordinarySpaces.contains(origin), workspace.ordinarySpaces.contains(destination),
               bounds.width.isFinite, bounds.width > 0 else { return nil }
         return WorkspaceRoute(display: workspace.identifier, origin: origin, destination: destination,
-                              width: Double(bounds.width) * Double(direction))
+                              width: Double(bounds.width) * Double(direction), displayID: workspace.displayID)
     }
 }
 
@@ -125,7 +127,7 @@ final class SpaceInventory {
             (space["type"] as? NSNumber)?.intValue == 0 ? id : nil
         })
         let workspace = (record["Display Identifier"] as? String).map {
-            WorkspaceDisplay(identifier: $0, ordinarySpaces: ordinarySpaces)
+            WorkspaceDisplay(identifier: $0, ordinarySpaces: ordinarySpaces, displayID: display)
         }
         return DesktopLayout(bounds: CGDisplayBounds(display), index: index,
                              spaceIDs: ids, refreshRate: refreshRate, workspace: workspace)

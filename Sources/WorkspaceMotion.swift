@@ -1,4 +1,5 @@
-import Foundation
+import AppKit
+import QuartzCore
 
 struct WorkspacePacing {
     let interval: TimeInterval
@@ -35,6 +36,9 @@ struct WorkspacePacing {
 }
 
 struct WorkspaceMotion {
+    private static let referenceStep = 1.0 / 60
+    private static let velocityRetention = 0.695
+
     private struct Samples {
         let positions: [Double]
         let step: TimeInterval
@@ -62,13 +66,13 @@ struct WorkspaceMotion {
     }
 
     private static func fixedSixty(from start: Double, speed: Double) -> Samples {
-        let step = 1.0 / 60
+        let step = referenceStep
         var position = start
         var velocity = min(ReleaseProfile.maximumSpeed, max(0, speed))
         var values = [position]
         // Integrate on the measured 60 Hz reference clock. Display ticks only sample this curve.
         while position < 0.998 && values.count < 91 {
-            velocity = 0.695 * velocity + 2 * (1 - position)
+            velocity = velocityRetention * velocity + 2 * (1 - position)
             position += velocity * step
             values.append(min(position, 1))
         }
@@ -109,6 +113,14 @@ struct WorkspaceMotion {
 
     static func dragPosition(_ progress: Double) -> Double {
         min(1, max(0, 0.94 * abs(progress) - 0.035))
+    }
+
+    static func completesSwipe(phase: SwipePhase, progress: Double, velocity: Double) -> Bool {
+        guard phase == .ended, progress.isFinite, velocity.isFinite,
+              progress > 0, dragPosition(progress) > 0 else { return false }
+        // Use the release curve's damping to estimate where the gesture would coast.
+        let projected = progress + velocity * referenceStep / (1 - velocityRetention)
+        return projected >= 0.33
     }
 
     var duration: TimeInterval {
@@ -174,9 +186,9 @@ final class WorkspaceAnimator {
     private struct Release {
         let motion: WorkspaceRelease
         let started: TimeInterval
-        let interval: TimeInterval
         let target: Int
         let direction: Double
+        var lastFrame: TimeInterval = 0
 
         func position(at elapsed: TimeInterval) -> Double {
             Double(target) + direction * (motion.position(at: elapsed) - 1)
@@ -188,6 +200,14 @@ final class WorkspaceAnimator {
         let deadline: TimeInterval
     }
 
+    private final class DisplayLinkTarget: NSObject {
+        weak var animator: WorkspaceAnimator?
+
+        @objc func step(_ link: CADisplayLink) {
+            animator?.displayFrame(link)
+        }
+    }
+
     private let currentSpace: (String) -> UInt64?
     private let positionSpace: (UInt64, Double) -> Bool
     private let showSpace: (UInt64, Bool) -> Bool
@@ -197,6 +217,7 @@ final class WorkspaceAnimator {
     private var selection: Selection?
     private var unconfirmedSelection: WorkspaceRoute?
     private var timer: Timer?
+    private var displayLink: CADisplayLink?
     private var isClearing = false
     var handoffFinished: (() -> Void)?
 
@@ -211,6 +232,8 @@ final class WorkspaceAnimator {
         self.showSpace = showSpace
         self.selectSpace = selectSpace
     }
+
+    deinit { stopFrames() }
 
     var isSettling: Bool { release != nil || selection != nil }
     var isReleasing: Bool { release != nil }
@@ -233,8 +256,7 @@ final class WorkspaceAnimator {
         stage.spaces[target] = layout.spaceIDs[index]
         let lower = Double(stage.spaces.keys.min() ?? 0)
         let upper = Double(stage.spaces.keys.max() ?? 0)
-        timer?.invalidate()
-        timer = nil
+        stopFrames()
         self.release = nil
         return Continuation(stageID: stage.id, position: stage.position, previousTarget: release.target,
                             target: target, direction: Double(axis), bounds: lower...upper)
@@ -298,13 +320,45 @@ final class WorkspaceAnimator {
         let motion = WorkspaceMotion(from: 1 - abs(distance), speed: speed, returning: false,
                                      proMotionBlend: pacing.proMotionBlend)
         let timing = pacing.timings.timing(forReturning: returning)
+        stopFrames()
+        let now = CACurrentMediaTime()
         release = Release(motion: WorkspaceRelease(motion: motion, scale: scale, timing: timing),
-                          started: ProcessInfo.processInfo.systemUptime, interval: pacing.interval,
-                          target: target, direction: distance < 0 ? -1 : 1)
-        let timer = Timer(timeInterval: pacing.interval, repeats: true) { [weak self] _ in self?.advance() }
+                          started: now, target: target, direction: distance < 0 ? -1 : 1)
+        advance(to: now + pacing.interval)
+        if isSettling { startFrames(for: stage.route.displayID, interval: pacing.interval) }
+    }
+
+    private func startFrames(for displayID: CGDirectDisplayID?, interval: TimeInterval) {
+        if let displayID, let screen = NSScreen.screens.first(where: {
+            ($0.deviceDescription[.init("NSScreenNumber")] as? NSNumber)?.uint32Value == displayID
+        }) {
+            let target = DisplayLinkTarget()
+            target.animator = self
+            let link = screen.displayLink(target: target, selector: #selector(DisplayLinkTarget.step(_:)))
+            let rate = Float(1 / interval)
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, rate), maximum: rate, preferred: rate)
+            displayLink = link
+            link.add(to: .main, forMode: .common)
+            return
+        }
+
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            self?.advance(to: CACurrentMediaTime() + interval)
+        }
         self.timer = timer
         RunLoop.main.add(timer, forMode: .common)
-        advance()
+    }
+
+    private func stopFrames() {
+        displayLink?.invalidate()
+        displayLink = nil
+        timer?.invalidate()
+        timer = nil
+    }
+
+    private func displayFrame(_ link: CADisplayLink) {
+        guard displayLink === link else { return }
+        advance(to: link.targetTimestamp)
     }
 
     func activeSpaceDidChange() -> Bool {
@@ -359,16 +413,19 @@ final class WorkspaceAnimator {
         return true
     }
 
-    private func advance() {
+    private func advance(to presentationTime: TimeInterval) {
         if selection != nil {
             resolveSelection()
             return
         }
-        guard let release, let stage else { return }
-        let elapsed = ProcessInfo.processInfo.systemUptime - release.started
+        guard var release, let stage, presentationTime.isFinite else { return }
+        let elapsed = presentationTime - release.started
+        guard elapsed > release.lastFrame else { return }
+        release.lastFrame = elapsed
+        self.release = release
         if elapsed >= release.motion.duration {
             finish(at: release.target)
-        } else if !draw(release.position(at: elapsed + release.interval)), self.stage === stage {
+        } else if !draw(release.position(at: elapsed)), self.stage === stage {
             reset()
         }
     }
@@ -416,8 +473,7 @@ final class WorkspaceAnimator {
             unconfirmedSelection = stage.route
         }
         let current = selection != nil && reported != selection?.space ? nil : reported
-        timer?.invalidate()
-        timer = nil
+        stopFrames()
         release = nil
         selection = nil
         self.stage = nil

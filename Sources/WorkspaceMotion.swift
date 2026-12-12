@@ -230,6 +230,10 @@ final class WorkspaceAnimator {
     var isSettling: Bool { release != nil || selection != nil }
     var isReleasing: Bool { release != nil }
 
+    func canStageMotion(on display: String) -> Bool {
+        selection == nil && !isClearing && unconfirmedOrigins[display] == nil
+    }
+
     func continueMotion(in layout: DesktopLayout, direction: Int) -> Continuation? {
         guard let stage, let release, let workspace = layout.workspace, direction == 1 || direction == -1 else { return nil }
         let axis = stage.route.width > 0 ? 1 : -1
@@ -264,7 +268,7 @@ final class WorkspaceAnimator {
     }
 
     func drag(_ route: WorkspaceRoute, to position: Double) -> Bool {
-        guard selection == nil, !isClearing, unconfirmedOrigins[route.display] == nil else { return false }
+        guard canStageMotion(on: route.display) else { return false }
         if stage?.route != route {
             reset()
             guard currentSpace(route.display) == route.origin else { return false }

@@ -244,11 +244,38 @@ final class SwipeTap {
         deferredEvents.removeAll(keepingCapacity: true)
         deferredGestureSender = nil
         // Posting through the session first would rewrite the original gesture's source.
-        for event in events {
+        var index = events.startIndex
+        while index < events.endIndex {
+            if let (last, terminal) = finishedOutwardSwipe(in: events[index...]) {
+                terminal.closeWithoutMotion()
+                postDeferredEvent(terminal.event)
+                index = last + 1
+                continue
+            }
+            let event = events[index]
             if let result = handle(proxy: nil, type: event.type, event: event) {
                 postDeferredEvent(result)
             }
+            index += 1
         }
+    }
+
+    private func finishedOutwardSwipe(in events: ArraySlice<CGEvent>) -> (Int, DockSwipe)? {
+        // Replaying a completed swipe past the newly selected edge would start a late Dock rebound.
+        guard shouldTryWorkspace, gesture == nil, !animator.isSettling, deferredEvents.isEmpty,
+              let first = events.first, let begin = DockSwipe(first), begin.phase == .began,
+              let sender = begin.payload()?.sender, !nativeOwnsInput(at: first.location),
+              let layout = inventory?.read(at: first.location), layout.isAtEdge,
+              let route = layout.route(direction: layout.index == 0 ? 1 : -1),
+              animator.canStageMotion(on: route.display),
+              WorkspacePacing(settings: settings, refreshRate: layout.refreshRate) != nil else { return nil }
+        for index in events.indices.dropFirst() {
+            guard let swipe = DockSwipe(events[index]), swipe.phase != .began,
+                  swipe.payload()?.sender == sender,
+                  swipe.progress == 0 || layout.isPastEdge(swipe.progress) else { return nil }
+            if swipe.phase != .changed { return (index, swipe) }
+        }
+        return nil
     }
 
     private func postDeferredEvent(_ event: CGEvent) {

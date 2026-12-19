@@ -204,3 +204,81 @@ private func writeFixed(_ value: Double, at offset: Int, bytes: inout [UInt8]) {
     let bits = UInt32(bitPattern: Int32(value * 65_536))
     for index in 0..<4 { bytes[offset + index] = UInt8(truncatingIfNeeded: bits >> (index * 8)) }
 }
+
+// Horizontal Dock gestures use logical progress in Quartz and device coordinates
+// in the embedded HID record. Both parts must describe a single motion.
+struct DockFrame {
+    let event: CGEvent
+    let companion: CGEvent
+
+    init?(phase: SwipePhase, progress: Double, delta: Double, velocity: Double = 0, at location: CGPoint, natural: Bool) {
+        guard progress.isFinite, velocity.isFinite, delta.isFinite, abs(delta) < 32768, abs(progress) < 32768, abs(velocity) < 32768,
+              let event = CGEvent(source: nil), let companion = CGEvent(source: nil) else { return nil }
+        let tick = mach_absolute_time()
+        let terminal = phase == .ended || phase == .cancelled
+        event.location = location
+        event.timestamp = DispatchTime.now().uptimeNanoseconds
+        let value = phase.rawValue
+        func integer(_ id: UInt32, _ n: Int64) { event.setIntegerValueField(CGEventField(rawValue: id)!, value: n) }
+        func real(_ id: UInt32, _ n: Double) { event.setDoubleValueField(CGEventField(rawValue: id)!, value: n) }
+        integer(55, 30)
+        integer(110, 23)
+        integer(123, 1)
+        integer(132, value)
+        integer(134, value)
+        real(138, 3)
+        real(169, Double(tick))
+        real(124, progress)
+        real(125, delta)
+        real(129, velocity)
+        real(130, velocity)
+        companion.setIntegerValueField(CGEventField(rawValue: 55)!, value: 29)
+        companion.location = location
+        self.companion = companion
+        if #unavailable(macOS 27.0) { self.event = event; return }
+
+        guard let data = event.data else { return nil }
+        var bytes = data as Data
+        func put<T: FixedWidthInteger>(_ n: T) {
+            var little = n.littleEndian
+            withUnsafeBytes(of: &little) { bytes.append(contentsOf: $0) }
+        }
+        func fixed(_ x: Double) -> Int32 { Int32(((natural ? -x : x) * 65_536).rounded()) }
+        bytes.append(contentsOf: [0, terminal ? 96 : 68, 0x10, 0x6d])
+        put(tick)
+        put(UInt64(0))
+        put(UInt64(0))
+        put(UInt32(terminal ? 2 : 1))
+        put(UInt32(40))
+        put(UInt32(23))
+        put(UInt32(value) << 24)
+        put(UInt32(0))
+        put(fixed(delta))
+        put(UInt32(0))
+        put(UInt64(0))
+        put(UInt16(1))
+        put(UInt16(3))
+        put(fixed(progress))
+        if terminal {
+            put(UInt32(28))
+            put(UInt32(9))
+            put(UInt32(0))
+            put(UInt32(1))
+            put(fixed(velocity))
+            put(fixed(velocity))
+            put(UInt32(0))
+        }
+        guard let compiled = CGEvent(withDataAllocator: nil, data: bytes as CFData) else { return nil }
+        self.event = compiled
+    }
+
+    func send(after proxy: CGEventTapProxy?) {
+        if let proxy {
+            event.tapPostEvent(proxy)
+            companion.tapPostEvent(proxy)
+        } else {
+            event.post(tap: .cgSessionEventTap)
+            companion.post(tap: .cgSessionEventTap)
+        }
+    }
+}

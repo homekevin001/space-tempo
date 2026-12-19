@@ -39,7 +39,6 @@ final class SwipeTap {
             currentSpace: { [weak self] in self?.inventory?.currentSpace(on: $0) },
             settledVisibility: { [weak self] display in
                 guard let self, self.tracking?.layout?.workspace?.identifier != display,
-                      self.gesture?.layout.workspace?.identifier != display,
                       (self.nativeHandoffs[display]?.expires ?? 0) <= ProcessInfo.processInfo.systemUptime else { return nil }
                 return self.inventory?.settledVisibility(on: display)
             },

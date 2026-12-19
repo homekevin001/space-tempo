@@ -262,8 +262,10 @@ final class WorkspaceAnimator {
 
     func canStageMotion(on display: String) -> Bool {
         guard selection == nil, !isClearing else { return false }
-        guard let check = pendingVisibility[display] else { return true }
-        return check.unconfirmedOrigin == nil || check.waitingForChange
+        guard let check = pendingVisibility[display], let origin = check.unconfirmedOrigin else { return true }
+        // A change notification can precede the new selection becoming readable.
+        guard let current = currentSpace(display), current != origin else { return false }
+        return check.lateTargets.contains(current)
     }
 
     func beginMotion(in layout: DesktopLayout, direction: Int) -> Continuation? {
@@ -324,6 +326,15 @@ final class WorkspaceAnimator {
         if stage?.route != route {
             reset()
             guard currentSpace(route.display) == route.origin else { return false }
+            if let check = pendingVisibility[route.display], check.lateTargets.contains(route.origin) {
+                // The system can select a previously hidden destination without showing it.
+                guard let snapshot = settledVisibility(route.display), snapshot.current == route.origin,
+                      snapshot.visible.isSubset(of: check.touched),
+                      positionSpace(route.origin, 0), showSpace(route.origin, true) else { return false }
+                for space in snapshot.visible where space != route.origin && space != route.destination {
+                    guard positionSpace(space, -route.width) else { return false }
+                }
+            }
             guard positionSpace(route.destination, route.width),
                   showSpace(route.destination, true) else {
                 _ = positionSpace(route.destination, 0)
@@ -413,7 +424,6 @@ final class WorkspaceAnimator {
     func activeSpaceDidChange() -> Bool {
         for (display, check) in pendingVisibility {
             let current = currentSpace(display)
-            if let current, current != check.unconfirmedOrigin { pendingVisibility[display]?.unconfirmedOrigin = nil }
             if current == nil || current != check.previous?.current { pendingVisibility[display]?.previous = nil }
         }
         scheduleVisibilityCheck()

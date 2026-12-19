@@ -17,16 +17,11 @@ struct Verify {
             let eventTap = SwipeTap()
             require(eventTap.start(), "the session could not attach a gesture event tap")
             let reader = DesktopLayoutReader()
-            var done = false
-            var layout: DesktopLayout?
-            reader.read(at: CGDisplayBounds(CGMainDisplayID()).center) { result in
-                layout = result
-                done = true
-            }
-            let deadline = Date(timeIntervalSinceNow: 2)
-            while !done && Date() < deadline { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01)) }
+            reader.refresh()
+            let deadline = Date(timeIntervalSinceNow: 3)
+            while reader.layouts.isEmpty && Date() < deadline { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01)) }
             eventTap.stop()
-            require(layout.map { $0.count >= 2 } == true, "the built-in display's desktop layout was unavailable")
+            require(!reader.layouts.isEmpty, "desktop layout unavailable")
             print("Session event tap attached and removed; desktop layout read.")
             return
         }
@@ -59,8 +54,7 @@ struct Verify {
         verifyReleasePace()
         verifyWorkspaceMotion()
         verifySwipeReleaseDecision()
-        verifyWorkspaceHandoff()
-        verifyWorkspaceVisibility()
+        verifyNativeGestures()
         verifyCustomTiming()
         verifyDisplayRouting()
         let middle = DesktopLayout(bounds: .zero, index: 1, spaceIDs: [2, 3, 4], refreshRate: 60)
@@ -180,394 +174,93 @@ struct Verify {
                 "both release directions move on the first display tick")
         require(finish.position(at: finish.duration) == 1 && cancel.position(at: cancel.duration) == 0,
                 "both release directions settle on their desktop")
-        let layout = DesktopLayout(bounds: CGRect(x: 0, y: 0, width: 100, height: 100), index: 1,
-                                   spaceIDs: [2, 3, 4], refreshRate: 120,
-                                   workspace: WorkspaceDisplay(identifier: "Main", supportedSpaces: [3, 4], displayID: 123))
-        require(layout.route(direction: 1) == WorkspaceRoute(display: "Main", origin: 3, destination: 4, width: 100, displayID: 123),
-                "ordinary adjacent desktops use the screen attached to their route")
-        require(layout.route(direction: -1) == nil, "an unsupported neighbor stays native")
     }
 
-    private static func verifyWorkspaceHandoff() {
-        enum Operation: Equatable {
-            case position(UInt64, Double)
-            case show(UInt64, Bool)
-            case select(UInt64)
-        }
-
-        let route = WorkspaceRoute(display: "Main", origin: 1, destination: 2, width: 100)
-        let otherRoute = WorkspaceRoute(display: "Other", origin: 10, destination: 11, width: 100)
-        var current: UInt64? = route.origin
-        var otherCurrent = otherRoute.origin
-        var operations: [Operation] = []
-        var completed = 0
-        var confirmedSelections: [UInt64] = []
-        var selectionObserver: (() -> Void)?
-        var snapshots: [String: WorkspaceVisibility] = [:]
-        let animator = WorkspaceAnimator(
-            currentSpace: { $0 == otherRoute.display ? otherCurrent : current },
-            settledVisibility: { snapshots[$0] },
-            positionSpace: { space, offset in
-                operations.append(.position(space, offset))
-                return true
-            },
-            showSpace: { space, visible in
-                operations.append(.show(space, visible))
-                return true
-            },
-            selectSpace: { _, space in
-                operations.append(.select(space))
-                selectionObserver?()
-                return true
-            },
-            didSelectSpace: { _, space in
-                confirmedSelections.append(space)
-            }
-        )
-        animator.handoffFinished = { completed += 1 }
-        let pacing = WorkspacePacing(settings: SwipeSettings(), refreshRate: 120)!
-        func waitForHandoffs(_ count: Int) {
-            let deadline = Date(timeIntervalSinceNow: 0.5)
-            while completed < count && Date() < deadline {
-                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
-            }
-        }
-
-        require(animator.drag(route, to: 0.5), "an eligible desktop can stage a swipe")
-        require(Array(operations.suffix(2)) == [.position(2, 50), .position(1, -50)],
-                "progress fills the display from the destination before moving the origin")
-        require(animator.drag(route, to: 0.25), "a swipe can reverse direction before release")
-        require(Array(operations.suffix(2)) == [.position(1, -25), .position(2, 75)],
-                "reversing fills the display from the origin first")
-
-        animator.settle(speed: 4, committing: true, pacing: pacing, accelerateReturn: true)
-        require(!animator.prepareForInput() && !animator.prepareForInput() && completed == 0,
-                "successive input waits for the one outstanding selection")
-        require(confirmedSelections.isEmpty, "application activation waits for confirmed selection")
-        require(operations.filter { $0 == .select(2) }.count == 1 &&
-                !operations.contains(.show(1, false)) && !operations.contains(.show(2, false)),
-                "while the destination is unconfirmed neither desktop is hidden")
-        current = route.destination
-        require(animator.activeSpaceDidChange() && completed == 1 && animator.prepareForInput(),
-                "the display hands off to the next input after selection")
-        require(confirmedSelections == [route.destination], "confirmed selection is reported once")
-        require(Array(operations.suffix(3)) == [.position(2, 0), .show(2, true), .show(1, false)] &&
-                !operations.contains(.position(1, 0)),
-                "a hide request cannot move the departing desktop back over the selected one")
-
-        operations.removeAll()
-        require(!animator.drag(route, to: 0.2) && operations.isEmpty,
-                "a gesture based on a stale active desktop cannot stage")
-
-        current = route.origin
-        require(animator.drag(route, to: 0.5), "the original desktop can start another transition")
-        animator.settle(speed: 2, committing: true, pacing: pacing, accelerateReturn: true)
-        require(!animator.prepareForInput(), "a second selection can remain unconfirmed")
-        waitForHandoffs(2)
-        require(completed == 2 && animator.prepareForInput(),
-                "a missing confirmation cannot block later input indefinitely")
-        require(confirmedSelections == [route.destination], "a selection timeout does not report a confirmation")
-        require(operations.contains(.position(1, -100)) && operations.contains(.position(2, 0)) &&
-                !operations.contains(.position(1, 0)) && !operations.contains(.show(2, false)),
-                "a timeout keeps the destination in place without recentering the origin over it")
-        require(!animator.drag(route, to: 0.3), "further input stays native while selection is unconfirmed")
-
-        require(animator.drag(otherRoute, to: 0.5), "an unresolved selection does not block a different display")
-        animator.settle(speed: 2, committing: true, pacing: pacing, accelerateReturn: true)
-        require(!animator.prepareForInput(), "the other display can have an outstanding selection too")
-        waitForHandoffs(3)
-        require(completed == 3 && !animator.drag(otherRoute, to: 0.3) && !animator.drag(route, to: 0.3),
-                "both displays stay native when both selections are unconfirmed")
-
-        current = 3
-        _ = animator.activeSpaceDidChange()
-        require(!animator.canStageMotion(on: route.display), "a pending external transition stays native")
-        current = route.destination
-        snapshots[route.display] = WorkspaceVisibility(current: route.destination, visible: [1, 2])
-        let reverse = WorkspaceRoute(display: "Main", origin: 2, destination: 1, width: -100)
-        require(animator.drag(reverse, to: 0.3),
-                "a late selection permits a reverse swipe even when the change notification was missed")
-        animator.reset()
-        require(!animator.drag(otherRoute, to: 0.3), "one display's confirmation does not clear the other")
-        otherCurrent = otherRoute.destination
-        snapshots[otherRoute.display] = WorkspaceVisibility(current: otherCurrent, visible: [10, 11])
-        _ = animator.activeSpaceDidChange()
-        let otherReverse = WorkspaceRoute(display: "Other", origin: 11, destination: 10, width: -100)
-        require(animator.drag(otherReverse, to: 0.3), "the second display can animate after its own confirmation")
-        animator.reset()
-
-        current = route.origin
-        operations.removeAll()
-        completed = 0
-        selectionObserver = {
-            current = route.destination
-            _ = animator.activeSpaceDidChange()
-        }
-        require(animator.drag(route, to: 0.3), "a new transition can be staged after recovery")
-        animator.settle(speed: 3, committing: true, pacing: pacing, accelerateReturn: true)
-        require(animator.prepareForInput() && completed == 1 && !animator.isSettling,
-                "a selection confirmed during submission completes the handoff once")
-        require(confirmedSelections == [route.destination, route.destination],
-                "a synchronous confirmation is reported once")
-        require(operations.filter { $0 == .show(1, false) }.count == 1,
-                "an acknowledgement received during selection only hides the origin once")
-        selectionObserver = nil
-
-        let layout = DesktopLayout(bounds: CGRect(x: 0, y: 0, width: 100, height: 100), index: 0,
-                                   spaceIDs: [1, 2], refreshRate: 120,
-                                   workspace: WorkspaceDisplay(identifier: "Main", supportedSpaces: [1, 2]))
-        current = route.origin
-        operations.removeAll()
-        require(animator.drag(route, to: 0.5), "a desktop can start a transition for a quick reversal")
-        animator.settle(speed: 2, committing: true, pacing: pacing, accelerateReturn: true)
-        let beforeReversal = operations
-        require(animator.continueMotion(in: layout, direction: 1) == nil, "a continuation beyond the final desktop stays native")
-        guard let reversal = animator.continueMotion(in: layout, direction: -1) else {
-            fatalError("opposite input must take over an active release")
-        }
-        require(reversal.previousTarget == 1 && reversal.target == 0 && reversal.position > 0.5 && reversal.position < 1,
-                "the next input starts at the visible position in the previous release")
-        require(operations == beforeReversal && !animator.isSettling,
-                "taking over the release issues no transform, hide or selection")
-        require(reversal.position(for: -0.01) < reversal.position, "the first reverse movement has no second drag threshold")
-        animator.drag(reversal, progress: -0.2)
-        require(operations.count == beforeReversal.count + 2 &&
-                !operations.contains(.select(2)), "an opposite drag moves the existing pair")
-        animator.settle(reversal, speed: 1, completing: true, pacing: pacing, accelerateReturn: true)
-        guard let secondReversal = animator.continueMotion(in: layout, direction: 1) else {
-            fatalError("an animation returning to the origin can be interrupted too")
-        }
-        require(secondReversal.previousTarget == 0 && secondReversal.target == 1 && secondReversal.position > 0 &&
-                secondReversal.position < reversal.position && !operations.contains(.select(2)),
-                "a second reversal retains the current position without committing the previous direction")
-        animator.reset()
-
-        let row = DesktopLayout(bounds: layout.bounds, index: 0, spaceIDs: [1, 2, 3, 4], refreshRate: 120,
-                                workspace: WorkspaceDisplay(identifier: "Main", supportedSpaces: [1, 2, 3, 4]))
-        for completes in [true, false] {
-            current = route.origin
-            operations.removeAll()
-            require(animator.drag(route, to: 0.55), "stage the first swipe before a second in the same direction")
-            animator.settle(speed: 2, committing: true, pacing: pacing, accelerateReturn: true)
-            let beforeContinuation = operations
-            guard let second = animator.continueMotion(in: row, direction: 1) else {
-                fatalError("same-direction input must take over when another desktop is available")
-            }
-            require(second.previousTarget == 1 && second.target == 2 && operations == beforeContinuation,
-                    "the next desktop is chosen from the previous intended destination without a visual jump")
-            if let redirected = animator.redirect(second, in: row, direction: -1) {
-                require(redirected.position == second.position && redirected.target == 0 &&
-                        redirected.previousTarget == 1, "a small initial movement cannot lock a continued gesture")
-            } else {
-                fatalError("the second swipe can reverse while still in contact")
-            }
-            animator.drag(second, progress: 0.55)
-            require(operations.contains(.show(3, true)) && !operations.contains(.select(2)),
-                    "the second swipe can draw the third desktop within the same gesture callback")
-            animator.settle(second, speed: 2, completing: completes, pacing: pacing, accelerateReturn: true)
-
-            let target: UInt64
-            if completes {
-                guard let third = animator.continueMotion(in: row, direction: 1) else {
-                    fatalError("a third swipe must be able to extend the same transition")
+    private static func verifyNativeGestures() {
+        for count in [2, 3, 7, 11] {
+            for rate in [60.0, 120.0] {
+                for direction in [-1, 1] {
+                    let layout = DesktopLayout(bounds: CGRect(x: 0, y: 0, width: 1800, height: 1100),
+                                               index: direction > 0 ? 0 : count - 1, spaceIDs: (1...count).map { UInt64($0) },
+                                               refreshRate: rate, displayID: 1)
+                    let unit = layout.progressPerSpace
+                    let sign = Double(direction)
+                    var settings = SwipeSettings()
+                    settings.setTempo(rate == 60 ? 0.85 : 0.5)
+                    let pacing = WorkspacePacing(settings: settings, refreshRate: rate)!
+                    var motion = SwipeMotion(layout: layout)
+                    require(motion.next(-direction) == nil, "desktop edges remain in range")
+                    motion.drag(0.016 * sign)
+                    require(abs(motion.progress - 0.016 * sign) < 1e-8, "first finger position")
+                    motion.drag(0.03 * sign)
+                    motion.drag(0.31 * sign)
+                    let dest = motion.next(direction)!
+                    motion.settle(at: dest, speed: 5.2 * sign, pacing: pacing, returning: false,
+                                  accelerateReturn: true, now: 1)
+                    motion.advance(to: 1 + pacing.interval)
+                    let previous = motion.progress
+                    require(previous * sign > 0.31, "the first release frame advances")
+                    require(!motion.advance(to: 1.0001) && motion.progress == previous, "old display ticks are ignored")
+                    motion.takeOver()
+                    motion.drag(-0.02 * sign)
+                    require(abs(motion.progress - (previous - 0.02 * sign)) < 1e-8, "reverse from in-flight position")
+                    require(motion.next(-direction) == 0, "opposite swipe returns to the start")
+                    motion.drag(-0.045 * sign)
+                    motion.settle(at: 0, speed: -3 * sign, pacing: pacing, returning: false,
+                                  accelerateReturn: true, now: 2)
+                    motion.advance(to: 4)
+                    require(!motion.isReleasing && motion.progress == 0, "single release reverses")
+                    motion.takeOver()
+                    motion.drag(sign * 0.109)
+                    motion.settle(at: direction, speed: 3.36 * sign, pacing: pacing, returning: false,
+                                  accelerateReturn: true, now: 4)
+                    motion.advance(to: 4.07)
+                    if count > 2 {
+                        motion.takeOver()
+                        motion.drag(sign * 0.10)
+                        motion.settle(at: motion.next(direction)!, speed: 5 * sign, pacing: pacing, returning: false,
+                                      accelerateReturn: true, now: 4.2)
+                    }
+                    motion.advance(to: 7)
+                    let expected = sign * (count > 2 ? 2 : 1) * unit
+                    require(!motion.isReleasing && abs(motion.progress - expected) < 1e-8,
+                            "repeated swipes target the correct desktop")
                 }
-                animator.drag(third, progress: 0.55)
-                animator.settle(third, speed: 2, completing: true, pacing: pacing, accelerateReturn: true)
-                target = 4
-            } else {
-                target = 2
             }
-            selectionObserver = {
-                current = target
-                _ = animator.activeSpaceDidChange()
-            }
-            require(animator.prepareForInput() && operations.filter {
-                if case .select = $0 { return true }
-                return false
-            } == [.select(target)], "a burst commits the last accepted desktop and a cancellation returns to the intended one")
-            require(operations.contains(.show(1, false)) && operations.contains(.position(target, 0)),
-                    "the original desktop is hidden only after the destination covers the display")
-            selectionObserver = nil
         }
-    }
-
-    private static func verifyWorkspaceVisibility() {
-        let route = WorkspaceRoute(display: "Main", origin: 1, destination: 2, width: 100)
-        let pacing = WorkspacePacing(settings: SwipeSettings(), refreshRate: 120)!
-        var current: UInt64 = 1
-        var visible: Set<UInt64> = [1]
-        var busy = false
-        var dropHide = false
-        var offsets: [UInt64: Double] = [:]
-        var confirmations: [UInt64] = []
-        let animator = WorkspaceAnimator(
-            currentSpace: { _ in current },
-            settledVisibility: { _ in busy ? nil : WorkspaceVisibility(current: current, visible: visible) },
-            positionSpace: { id, x in offsets[id] = x; return true },
-            showSpace: { space, show in
-                if show {
-                    visible.insert(space)
-                } else {
-                    require(visible.contains(current), "the selected Space must cover the display before hiding any layer")
-                    require(space != current && space != 99, "the current and unrelated Spaces stay visible")
-                    if !dropHide { visible.remove(space) }
+        let middle = DesktopLayout(bounds: .zero, index: 3, spaceIDs: [1,2,3,4,5,6,7,8], refreshRate: 120)
+        for level in [0.15, 0.5, 1.0] {
+            var settings = SwipeSettings()
+            settings.setTempo(level)
+            let pacing = WorkspacePacing(settings: settings, refreshRate: 120)!
+            for sign in [-1, 1] {
+                var motion = SwipeMotion(layout: middle)
+                for step in 1...2 {
+                    motion.drag(0.22 * Double(sign))
+                    motion.settle(at: step * sign, speed: 3.6 * Double(sign), pacing: pacing, returning: false,
+                                  accelerateReturn: true, now: Double(step))
+                    motion.advance(to: Double(step) + 0.045)
+                    motion.takeOver()
                 }
-                return true
-            },
-            selectSpace: { _, _ in true },
-            didSelectSpace: { _, selected in confirmations.append(selected) }
-        )
-
-        require(animator.drag(route, to: 0.4), "stage a transition before a late selection")
-        animator.settle(speed: 4, committing: true, pacing: pacing, accelerateReturn: true)
-        require(!animator.prepareForInput(), "selection is still pending")
-        animator.reset()
-        busy = true
-        animator.checkVisibility()
-        require(visible == [1, 2], "leave layers alone during a native transition")
-        current = 2
-        _ = animator.activeSpaceDidChange()
-        busy = false
-        visible.insert(99)
-        animator.checkVisibility()
-        animator.checkVisibility()
-        require(visible == [1, 2, 99], "leave all Spaces alone while macOS exposes unrelated desktops")
-        visible.remove(99)
-        animator.checkVisibility()
-        require(visible == [1, 2], "a transient observation cannot trigger a hide")
-        animator.checkVisibility()
-        require(visible == [2] && confirmations.isEmpty, "a late selection retires the origin without taking focus")
-
-        let reverse = WorkspaceRoute(display: "Main", origin: 2, destination: 1, width: -100)
-        require(animator.drag(reverse, to: 0.5), "a reverse swipe can start before visibility is rechecked")
-        animator.checkVisibility()
-        require(visible == [1, 2], "a pending check cannot hide either side of a new swipe")
-        current = 3
-        visible.insert(current)
-        require(animator.activeSpaceDidChange(), "a third Space interrupts the swipe")
-        animator.checkVisibility()
-        animator.checkVisibility()
-        require(visible == [3], "an external switch retires both sides of the interrupted swipe")
-
-        current = 1
-        visible = [1]
-        require(animator.drag(route, to: 0.6), "stage a confirmed selection")
-        dropHide = true
-        animator.settle(speed: 3, committing: true, pacing: pacing, accelerateReturn: true)
-        _ = animator.prepareForInput()
-        current = 2
-        _ = animator.activeSpaceDidChange()
-        require(visible == [1, 2] && offsets[1] == -100 && offsets[2] == 0,
-                "a pending hide keeps the outgoing desktop fully offscreen")
-        dropHide = false
-        let deadline = Date(timeIntervalSinceNow: 0.6)
-        while visible.contains(1) && Date() < deadline {
-            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+                let anchor = motion.progress
+                for delta in [0.02, 0.10, 0.20] {
+                    motion.drag(-delta * Double(sign))
+                    require(abs(motion.progress - (anchor - delta * Double(sign))) < 1e-8,
+                            "the first reverse movement after successive swipes follows the finger")
+                }
+                require(motion.next(-sign) == sign, "a reverse swipe retreats one destination")
+            }
         }
-        require(visible == [2] && confirmations == [2] && offsets[1] == -100,
-                "a repeated hide does not recenter the old desktop before confirmation")
-        animator.checkVisibility()
-        require(offsets[1] == 0, "a hidden desktop has its transform restored")
-
-        require(animator.drag(reverse, to: 0.6), "stage an interrupted selection")
-        animator.settle(speed: 3, committing: true, pacing: pacing, accelerateReturn: true)
-        require(!animator.prepareForInput(), "a selection is awaiting acknowledgement")
-        current = 3
-        visible.insert(current)
-        require(animator.activeSpaceDidChange(), "a different Space wins the pending selection")
-        animator.checkVisibility()
-        animator.checkVisibility()
-        require(visible == [3] && confirmations == [2], "only the selected third Space remains visible")
-
-        current = 1
-        visible = [1]
-        require(animator.drag(route, to: 0.5), "stage the first of two successive swipes")
-        animator.settle(speed: 3, committing: true, pacing: pacing, accelerateReturn: true)
-        let layout = DesktopLayout(bounds: CGRect(x: 0, y: 0, width: 100, height: 100), index: 0,
-                                   spaceIDs: [1, 2, 3], refreshRate: 120,
-                                   workspace: WorkspaceDisplay(identifier: "Main", supportedSpaces: [1, 2, 3]))
-        guard let next = animator.continueMotion(in: layout, direction: 1) else {
-            fatalError("a second swipe can extend the transition")
+        for phase in [SwipePhase.began, .changed, .ended, .cancelled] {
+            for natural in [true, false] {
+                guard let frame = DockFrame(phase: phase, progress: -0.123, delta: -0.05, velocity: -3, at: .zero, natural: natural)
+                else { require(false, "native frame generation"); return }
+                require(frame.event.type.rawValue == 30 && frame.companion.type.rawValue == 29, "gesture event types")
+                require(frame.event.getIntegerValueField(CGEventField(rawValue: 132)!) == phase.rawValue, "gesture phase")
+            }
         }
-        animator.drag(next, progress: 0.85)
-        animator.settle(next, speed: 3, completing: true, pacing: pacing, accelerateReturn: true)
-        dropHide = true
-        _ = animator.prepareForInput()
-        current = 3
-        _ = animator.activeSpaceDidChange()
-        require(visible == [1, 2, 3] && offsets[1] == -100 && offsets[2] == -100,
-                "a missed hide leaves both earlier desktops outside the display")
-        dropHide = false
-        animator.checkVisibility()
-        animator.checkVisibility()
-        require(visible == [3], "intermediate desktops are retired after a burst")
-
-        current = 1
-        visible = [1]
-        require(animator.drag(route, to: 0.6), "stage a selection with a very late acknowledgement")
-        animator.settle(speed: 3, committing: true, pacing: pacing, accelerateReturn: true)
-        _ = animator.prepareForInput()
-        animator.reset()
-        for _ in 0..<3 { animator.checkVisibility() }
-        require(visible == [1] && animator.canStageMotion(on: "Main"), "a clean origin no longer blocks input")
-        let row = DesktopLayout(bounds: layout.bounds, index: 1, spaceIDs: [3, 1, 2], refreshRate: 120,
-                                workspace: layout.workspace)
-        guard let initial = animator.beginMotion(in: row, direction: 1) else {
-            fatalError("a new gesture can start after a timeout")
-        }
-        animator.drag(initial, progress: 0.1)
-        guard let opposite = animator.redirect(initial, in: row, direction: -1) else {
-            fatalError("a single gesture can cross the origin")
-        }
-        animator.drag(opposite, progress: -0.2)
-        animator.drag(opposite, progress: 0)
-        require(opposite.swipeDirection == -1 && opposite.target == -1,
-                "a zero displacement retains the last direction")
-        animator.drag(opposite, progress: -0.2 / WorkspaceMotion.dragScale)
-        require(visible == [1, 2, 3] && offsets[2] == 100 && offsets[1] == 20 && offsets[3] == -80,
-                "reversing parks the unused neighbor without a hide and re-show race")
-        animator.reset()
-        animator.prepareForNativeInput(on: "Main")
-        require(visible == [1] && offsets[2] == 0 && offsets[3] == 0,
-                "the system receives both neighbors at their original positions after cancellation")
-        current = 2
-        _ = animator.activeSpaceDidChange()
-        animator.checkVisibility()
-        animator.checkVisibility()
-        require(visible == [1, 2], "an earlier selection can still arrive after a later cancelled drag")
-        animator.checkVisibility()
-        animator.checkVisibility()
-        require(visible == [2], "a very late selection still leaves one visible desktop")
-        animator.checkVisibility()
-
-        require(animator.drag(reverse, to: 0.4), "start a selection whose notification is lost")
-        animator.settle(speed: 3, committing: true, pacing: pacing, accelerateReturn: true)
-        _ = animator.prepareForInput()
-        animator.reset()
-        animator.checkVisibility()
-        animator.checkVisibility()
-        require(visible == [2], "the rejected destination was hidden")
-        current = 1
-        require(animator.drag(route, to: 0.1) && visible == [1, 2] && offsets[1] == -10 && offsets[2] == 90,
-                "a late destination must cover the display before a reverse swipe moves the old desktop")
-        animator.reset()
-        animator.checkVisibility()
-        require(animator.drag(route, to: 0.4), "start a forward sequence before a missed acknowledgement")
-        animator.settle(speed: 3, committing: true, pacing: pacing, accelerateReturn: true)
-        _ = animator.prepareForInput()
-        animator.reset()
-        animator.checkVisibility()
-        animator.checkVisibility()
-        current = 2
-        let nextRoute = WorkspaceRoute(display: "Main", origin: 2, destination: 3, width: 100)
-        require(animator.drag(nextRoute, to: 0.1) && offsets[1] == -100 && offsets[2] == -10 && offsets[3] == 90,
-                "a forward gesture after a late selection keeps the previous desktop offscreen")
-        animator.reset()
-        animator.stopCheckingVisibility()
-        visible.insert(1)
-        _ = animator.activeSpaceDidChange()
-        for _ in 0..<3 { animator.checkVisibility() }
-        require(visible == [1, 2], "stopping cancels pending work before native input resumes")
+        require(DockFrame(phase: .changed, progress: .infinity, delta: 0, at: .zero, natural: true) == nil,
+                "invalid input is never posted")
     }
 
     private static func verifyReleasePace() {

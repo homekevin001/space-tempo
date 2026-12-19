@@ -10,7 +10,7 @@ Space Tempo 是一个调节 macOS 桌面切换节奏的菜单栏应用。正常�
 
 从 [Releases](https://github.com/homekevin001/space-tempo/releases/latest) 下载 DMG，将其中的 Space Tempo 拖到 Applications。初次启用调速时，按应用内提示开启辅助功能权限。快捷键调速也需要输入监控权限。
 
-应用支持 Apple 芯片 Mac，要求 macOS 14 或更新版本。共用动画引擎会在运行时检查 WindowServer 接口，部分桌面布局和系统版本会沿用 macOS 的切换路径。触屏四指横滑的实际速度可能与触控板和键盘不同。
+应用支持 Apple 芯片 Mac，要求 macOS 14 或更新版本。普通桌面与单应用全屏共用调速逻辑。分屏布局或所需 WindowServer 接口不可用时，切换由 macOS 处理。触屏四指横滑的实际速度可能与触控板和键盘不同。
 
 ## 构建
 

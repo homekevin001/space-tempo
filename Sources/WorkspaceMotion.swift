@@ -111,8 +111,10 @@ struct WorkspaceMotion {
         return Samples(positions: values, step: step)
     }
 
+    static let dragScale = 0.94
+
     static func dragPosition(_ progress: Double) -> Double {
-        min(1, max(0, 0.94 * abs(progress) - 0.035))
+        min(1, dragScale * abs(progress))
     }
 
     var duration: TimeInterval {
@@ -157,8 +159,10 @@ final class WorkspaceAnimator {
         fileprivate let direction: Double
         fileprivate let bounds: ClosedRange<Double>
 
+        var swipeDirection: Int { (target - previousTarget) * Int(direction) }
+
         func position(for progress: Double) -> Double {
-            min(bounds.upperBound, max(bounds.lowerBound, position + 0.94 * direction * progress))
+            min(bounds.upperBound, max(bounds.lowerBound, position + WorkspaceMotion.dragScale * direction * progress))
         }
     }
 
@@ -167,11 +171,13 @@ final class WorkspaceAnimator {
         let id = UUID()
         var position = 0.0
         var spaces: [Int: UInt64]
-        var shown: Set<Int> = [0, 1]
+        var inFrame = [0, 1]
+        var touched: Set<UInt64>
 
         init(route: WorkspaceRoute) {
             self.route = route
             spaces = [0: route.origin, 1: route.destination]
+            touched = [route.origin, route.destination]
         }
     }
 
@@ -192,6 +198,20 @@ final class WorkspaceAnimator {
         let deadline: TimeInterval
     }
 
+    private struct VisibilityCheck {
+        var touched: Set<UInt64>
+        var lateTargets: Set<UInt64>
+        let earliestHide: TimeInterval
+        var unconfirmedOrigin: UInt64?
+        var previous: WorkspaceVisibility?
+
+        // A timed-out request can still take effect after the original Space is clean.
+        var waitingForChange: Bool {
+            guard !lateTargets.isEmpty, let previous else { return false }
+            return previous.visible == [previous.current]
+        }
+    }
+
     private final class DisplayLinkTarget: NSObject {
         weak var animator: WorkspaceAnimator?
 
@@ -201,37 +221,55 @@ final class WorkspaceAnimator {
     }
 
     private let currentSpace: (String) -> UInt64?
+    private let settledVisibility: (String) -> WorkspaceVisibility?
     private let positionSpace: (UInt64, Double) -> Bool
     private let showSpace: (UInt64, Bool) -> Bool
     private let selectSpace: (String, UInt64) -> Bool
+    private let didSelectSpace: (String, UInt64) -> Void
     private var stage: Stage?
     private var release: Release?
     private var selection: Selection?
-    private var unconfirmedOrigins: [String: UInt64] = [:]
+    private var pendingVisibility: [String: VisibilityCheck] = [:]
+    private var visibilityTimer: Timer?
     private var timer: Timer?
     private var displayLink: CADisplayLink?
     private var isClearing = false
     var handoffFinished: (() -> Void)?
 
     init(currentSpace: @escaping (String) -> UInt64?,
+         settledVisibility: @escaping (String) -> WorkspaceVisibility?,
          positionSpace: @escaping (UInt64, Double) -> Bool = tempoPositionSpace,
          showSpace: @escaping (UInt64, Bool) -> Bool = tempoShowSpace,
          selectSpace: @escaping (String, UInt64) -> Bool = { display, space in
              display.withCString { tempoSelectSpace($0, space) }
-         }) {
+         },
+         didSelectSpace: @escaping (String, UInt64) -> Void = { _, _ in }) {
         self.currentSpace = currentSpace
+        self.settledVisibility = settledVisibility
         self.positionSpace = positionSpace
         self.showSpace = showSpace
         self.selectSpace = selectSpace
+        self.didSelectSpace = didSelectSpace
     }
 
-    deinit { stopFrames() }
+    deinit {
+        stopFrames()
+        visibilityTimer?.invalidate()
+    }
 
     var isSettling: Bool { release != nil || selection != nil }
     var isReleasing: Bool { release != nil }
 
     func canStageMotion(on display: String) -> Bool {
-        selection == nil && !isClearing && unconfirmedOrigins[display] == nil
+        guard selection == nil, !isClearing else { return false }
+        guard let check = pendingVisibility[display] else { return true }
+        return check.unconfirmedOrigin == nil || check.waitingForChange
+    }
+
+    func beginMotion(in layout: DesktopLayout, direction: Int) -> Continuation? {
+        guard let route = layout.route(direction: direction), drag(route, to: 0), let stage else { return nil }
+        return Continuation(stageID: stage.id, position: 0, previousTarget: 0, target: 1,
+                            direction: Double(direction), bounds: 0...1)
     }
 
     func continueMotion(in layout: DesktopLayout, direction: Int) -> Continuation? {
@@ -241,20 +279,34 @@ final class WorkspaceAnimator {
         for (offset, space) in stage.spaces {
             let index = layout.index + offset * axis
             guard layout.spaceIDs.indices.contains(index), layout.spaceIDs[index] == space,
-                  workspace.ordinarySpaces.contains(space) else { return nil }
+                  workspace.supportedSpaces.contains(space) else { return nil }
         }
 
         // Successive inputs step from the intended desktop while drawing from the current position.
-        let target = release.target + axis * direction
+        guard let next = continuation(stage, in: layout, from: release.target, at: stage.position,
+                                      direction: direction) else { return nil }
+        stopFrames()
+        self.release = nil
+        return next
+    }
+
+    func redirect(_ current: Continuation, in layout: DesktopLayout, direction: Int) -> Continuation? {
+        guard let stage, stage.id == current.stageID else { return nil }
+        return continuation(stage, in: layout, from: current.previousTarget, at: current.position,
+                            direction: direction)
+    }
+
+    private func continuation(_ stage: Stage, in layout: DesktopLayout, from previous: Int,
+                              at position: Double, direction: Int) -> Continuation? {
+        let axis = stage.route.width > 0 ? 1 : -1
+        let target = previous + axis * direction
         let index = layout.index + target * axis
         guard layout.spaceIDs.indices.contains(index),
-              workspace.ordinarySpaces.contains(layout.spaceIDs[index]) else { return nil }
+              layout.workspace?.supportedSpaces.contains(layout.spaceIDs[index]) == true else { return nil }
         stage.spaces[target] = layout.spaceIDs[index]
         let lower = Double(stage.spaces.keys.min() ?? 0)
         let upper = Double(stage.spaces.keys.max() ?? 0)
-        stopFrames()
-        self.release = nil
-        return Continuation(stageID: stage.id, position: stage.position, previousTarget: release.target,
+        return Continuation(stageID: stage.id, position: position, previousTarget: previous,
                             target: target, direction: Double(axis), bounds: lower...upper)
     }
 
@@ -282,9 +334,10 @@ final class WorkspaceAnimator {
         return drag(to: position)
     }
 
-    func drag(_ continuation: Continuation, progress: Double) {
-        guard stage?.id == continuation.stageID else { return }
-        _ = drag(to: continuation.position(for: progress))
+    @discardableResult
+    func drag(_ continuation: Continuation, progress: Double) -> Bool {
+        guard stage?.id == continuation.stageID else { return false }
+        return drag(to: continuation.position(for: progress))
     }
 
     private func drag(to position: Double) -> Bool {
@@ -358,9 +411,12 @@ final class WorkspaceAnimator {
     }
 
     func activeSpaceDidChange() -> Bool {
-        unconfirmedOrigins = unconfirmedOrigins.filter { display, origin in
-            (currentSpace(display) ?? origin) == origin
+        for (display, check) in pendingVisibility {
+            let current = currentSpace(display)
+            if let current, current != check.unconfirmedOrigin { pendingVisibility[display]?.unconfirmedOrigin = nil }
+            if current == nil || current != check.previous?.current { pendingVisibility[display]?.previous = nil }
         }
+        scheduleVisibilityCheck()
         guard let stage, let current = currentSpace(stage.route.display) else { return false }
         guard current != stage.route.origin else { return false }
         return clear(stage, current: current)
@@ -368,8 +424,9 @@ final class WorkspaceAnimator {
 
     func reset() {
         if let stage {
-            let current = currentSpace(stage.route.display) ?? (selection == nil ? stage.route.origin : nil)
-            _ = clear(stage, current: current)
+            _ = clear(stage, current: currentSpace(stage.route.display))
+        } else if visibilityTimer?.isValid != true {
+            scheduleVisibilityCheck()
         }
     }
 
@@ -383,27 +440,24 @@ final class WorkspaceAnimator {
         for index in visible {
             let offset = stage.route.width * (Double(index) - position)
             guard let space = stage.spaces[index], positionSpace(space, offset) else { return false }
-            if !stage.shown.contains(index) {
+            if !stage.touched.contains(space) {
                 guard showSpace(space, true) else {
                     _ = positionSpace(space, 0)
                     return false
                 }
-                stage.shown.insert(index)
+                stage.touched.insert(space)
             }
             guard self.stage === stage else { return false }
         }
 
-        // Keep the selected desktop offscreen until WindowServer accepts the final selection.
-        if !visible.contains(0), abs(stage.position) < 1 {
-            let offset = position > 0 ? -stage.route.width : stage.route.width
-            guard positionSpace(stage.route.origin, offset) else { return false }
-        }
-        for index in stage.shown.sorted() where index != 0 && !visible.contains(index) {
-            guard let space = stage.spaces[index], showSpace(space, false) else { return false }
-            guard positionSpace(space, 0) else { return false }
-            stage.shown.remove(index)
+        // Keep a departing layer just outside the display. A reversal can reuse it
+        // without racing an asynchronous hide from an earlier frame.
+        for index in stage.inFrame where !visible.contains(index) {
+            let offset = Double(index) < position ? -stage.route.width : stage.route.width
+            guard let space = stage.spaces[index], positionSpace(space, offset) else { return false }
         }
         guard self.stage === stage else { return false }
+        stage.inFrame = visible
         stage.position = position
         return true
     }
@@ -463,29 +517,119 @@ final class WorkspaceAnimator {
             isClearing = false
             handoffFinished?()
         }
-        // A late selection can still arrive. Give macOS ownership until the active desktop is known.
-        if selection != nil, reported == nil || reported == stage.route.origin {
-            unconfirmedOrigins[stage.route.display] = stage.route.origin
-        }
-        let current = selection != nil && reported != selection?.space ? nil : reported
+        let display = stage.route.display
+        let current = reported ?? settledVisibility(display)?.current
+        let lateTarget = current != selection?.space ? selection?.space : nil
+        let confirmedSelection = current == selection?.space ? current : nil
         stopFrames()
         release = nil
         selection = nil
         self.stage = nil
 
-        let shown = stage.shown.sorted().compactMap { stage.spaces[$0] }
-        if let current, shown.contains(current) {
-            let covered = positionSpace(current, 0) && showSpace(current, true)
-            for previous in shown where previous != current {
-                if covered { _ = showSpace(previous, false) }
-                _ = positionSpace(previous, 0)
-            }
-        } else {
-            for space in shown {
-                _ = positionSpace(space, 0)
-                if current != nil, space != stage.route.origin { _ = showSpace(space, false) }
+        let previous = pendingVisibility[display]
+        let touched = stage.touched.union(previous?.touched ?? [])
+        var lateTargets = previous?.lateTargets ?? []
+        if let lateTarget { lateTargets.insert(lateTarget) }
+        let awaitingSelection = lateTarget != nil && (current == nil || current == stage.route.origin)
+        pendingVisibility[display] = VisibilityCheck(touched: touched, lateTargets: lateTargets,
+                                                     earliestHide: ProcessInfo.processInfo.systemUptime + 0.28,
+                                                     unconfirmedOrigin: awaitingSelection ? stage.route.origin : nil)
+        if lateTarget == nil, let current, stage.touched.contains(current),
+           positionSpace(current, 0), showSpace(current, true) {
+            for (index, space) in stage.spaces where space != current && stage.touched.contains(space) {
+                if stage.inFrame.contains(index) {
+                    let offset = Double(index) < stage.position ? -stage.route.width : stage.route.width
+                    _ = positionSpace(space, offset)
+                }
+                _ = showSpace(space, false)
             }
         }
+        scheduleVisibilityCheck()
+        if let confirmedSelection { didSelectSpace(display, confirmedSelection) }
         return true
+    }
+
+    // A hide request is asynchronous. Verify the final layers once, with bounded
+    // retries if WindowServer is still handing the display over to another Space.
+    private func scheduleVisibilityCheck(after delay: TimeInterval = 0.02) {
+        guard delay < 3, pendingVisibility.values.contains(where: { !$0.waitingForChange }) else { return }
+        if let existing = visibilityTimer, existing.isValid, existing.fireDate.timeIntervalSinceNow <= delay { return }
+        visibilityTimer?.invalidate()
+        let timer = Timer(timeInterval: delay, repeats: false) { [weak self] timer in
+            guard let self, self.visibilityTimer === timer else { return }
+            self.visibilityTimer = nil
+            self.checkVisibility(waitForSelection: true)
+            self.scheduleVisibilityCheck(after: delay * 2)
+        }
+        visibilityTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    func prepareForNativeInput(on display: String) {
+        guard stage?.route.display != display, let check = pendingVisibility[display],
+              !check.waitingForChange else { return }
+        checkVisibility(on: display, stopping: true)
+        // Dock may immediately reuse a neighbor for a rebound or a native swipe.
+        if let remaining = pendingVisibility[display], !remaining.waitingForChange {
+            restorePositions(remaining)
+        }
+    }
+
+    func nativeInputEnded() {
+        scheduleVisibilityCheck()
+    }
+
+    private func restorePositions(_ check: VisibilityCheck) {
+        for space in check.touched where stage?.touched.contains(space) != true {
+            _ = positionSpace(space, 0)
+        }
+    }
+
+    func stopCheckingVisibility() {
+        for display in pendingVisibility.keys { prepareForNativeInput(on: display) }
+        visibilityTimer?.invalidate()
+        visibilityTimer = nil
+        pendingVisibility.removeAll()
+    }
+
+    func checkVisibility(on requested: String? = nil, waitForSelection: Bool = false, stopping: Bool = false) {
+        for (display, check) in pendingVisibility where !check.waitingForChange {
+            if let requested, display != requested { continue }
+            guard stage?.route.display != display, let snapshot = settledVisibility(display) else {
+                pendingVisibility[display]?.previous = nil
+                continue
+            }
+            pendingVisibility[display]?.previous = snapshot
+            if snapshot.visible == [snapshot.current] {
+                // A submitted hide is not an acknowledgement. Restore transforms only
+                // once the outgoing layers have actually left the display.
+                restorePositions(check)
+                let remaining = check.lateTargets.subtracting([snapshot.current])
+                if remaining.isEmpty { pendingVisibility[display] = nil }
+                else {
+                    pendingVisibility[display]?.unconfirmedOrigin = nil
+                    pendingVisibility[display]?.lateTargets = remaining
+                    pendingVisibility[display]?.touched = remaining.union([snapshot.current])
+                }
+                continue
+            }
+            // Leave time for a late selection. Native animations can also expose unrelated Spaces.
+            if waitForSelection && check.unconfirmedOrigin == snapshot.current && ProcessInfo.processInfo.systemUptime < check.earliestHide { continue }
+            let leftovers = snapshot.visible.subtracting([snapshot.current])
+            guard leftovers.isSubset(of: check.touched), stopping || check.previous == snapshot else { continue }
+            if !snapshot.visible.contains(snapshot.current) {
+                if check.lateTargets.contains(snapshot.current), currentSpace(display) == snapshot.current {
+                    if positionSpace(snapshot.current, 0) { _ = showSpace(snapshot.current, true) }
+                }
+                continue
+            }
+            if check.touched.contains(snapshot.current) {
+                guard currentSpace(display) == snapshot.current, positionSpace(snapshot.current, 0) else { continue }
+            }
+            for space in leftovers {
+                guard currentSpace(display) == snapshot.current, stage?.route.display != display else { break }
+                _ = showSpace(space, false)
+            }
+        }
     }
 }

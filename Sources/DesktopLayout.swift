@@ -4,7 +4,7 @@ import Foundation
 
 struct WorkspaceDisplay {
     let identifier: String
-    let ordinarySpaces: Set<UInt64>
+    let supportedSpaces: Set<UInt64>
     var displayID: CGDirectDisplayID? = nil
 }
 
@@ -14,6 +14,11 @@ struct WorkspaceRoute: Equatable {
     let destination: UInt64
     let width: Double
     var displayID: CGDirectDisplayID? = nil
+}
+
+struct WorkspaceVisibility: Equatable {
+    let current: UInt64
+    let visible: Set<UInt64>
 }
 
 struct DesktopLayout {
@@ -41,7 +46,7 @@ struct DesktopLayout {
         guard let workspace, spaceIDs.indices.contains(index),
               let destination = neighbor(for: Double(direction)) else { return nil }
         let origin = spaceIDs[index]
-        guard workspace.ordinarySpaces.contains(origin), workspace.ordinarySpaces.contains(destination),
+        guard workspace.supportedSpaces.contains(origin), workspace.supportedSpaces.contains(destination),
               bounds.width.isFinite, bounds.width > 0 else { return nil }
         return WorkspaceRoute(display: workspace.identifier, origin: origin, destination: destination,
                               width: Double(bounds.width) * Double(direction), displayID: workspace.displayID)
@@ -63,9 +68,14 @@ final class DesktopLayoutReader {
 final class SpaceInventory {
     typealias Connection = @convention(c) () -> UInt32
     typealias CopySpaces = @convention(c) (UInt32) -> Unmanaged<CFArray>?
+    private typealias CopyVisibleSpaces = @convention(c) (UInt32, Int32) -> Unmanaged<CFArray>?
+    private typealias IsAnimating = @convention(c) (UInt32, CFString) -> Bool
+    private static let fullscreenSpaceType = 4
     private let library: UnsafeMutableRawPointer
     private let connection: Connection
     private let copySpaces: CopySpaces
+    private let copyVisibleSpaces: CopyVisibleSpaces?
+    private let isAnimating: IsAnimating?
 
     init?() {
         guard let library = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY | RTLD_LOCAL) else { return nil }
@@ -77,6 +87,8 @@ final class SpaceInventory {
         self.library = library
         self.connection = unsafeBitCast(connection, to: Connection.self)
         self.copySpaces = unsafeBitCast(copy, to: CopySpaces.self)
+        copyVisibleSpaces = dlsym(library, "SLSCopySpaces").map { unsafeBitCast($0, to: CopyVisibleSpaces.self) }
+        isAnimating = dlsym(library, "SLSManagedDisplayIsAnimating").map { unsafeBitCast($0, to: IsAnimating.self) }
     }
 
     deinit { dlclose(library) }
@@ -85,10 +97,50 @@ final class SpaceInventory {
         copySpaces(connection())?.takeRetainedValue() as? [[String: Any]]
     }
 
+    private func displayRecord(on identifier: String) -> [String: Any]? {
+        displayRecords()?.first { ($0["Display Identifier"] as? String) == identifier }
+    }
+
     func currentSpace(on identifier: String) -> UInt64? {
-        let display = displayRecords()?.first { ($0["Display Identifier"] as? String) == identifier }
-        return (display?["Current Space"] as? [String: Any])?["id64"]
+        (displayRecord(on: identifier)?["Current Space"] as? [String: Any])?["id64"]
             .flatMap { ($0 as? NSNumber)?.uint64Value }
+    }
+
+    var canCheckVisibility: Bool { copyVisibleSpaces != nil && isAnimating != nil }
+
+    func settledVisibility(on identifier: String) -> WorkspaceVisibility? {
+        // A Space can still be composited after another Space becomes current.
+        let visibleSelector: Int32 = 5
+        let cid = connection()
+        guard let copyVisibleSpaces, let isAnimating,
+              let visible = copyVisibleSpaces(cid, visibleSelector)?.takeRetainedValue() as? [NSNumber],
+              let display = displayRecord(on: identifier),
+              let current = display["Current Space"] as? [String: Any],
+              let selected = (current["id64"] as? NSNumber)?.uint64Value,
+              let spaces = display["Spaces"] as? [[String: Any]],
+              !isAnimating(cid, identifier as CFString) else { return nil }
+        let assigned = Set(spaces.compactMap { ($0["id64"] as? NSNumber)?.uint64Value })
+        let shown = assigned.intersection(visible.map(\.uint64Value))
+        guard assigned.contains(selected), !shown.isEmpty else { return nil }
+        return WorkspaceVisibility(current: selected, visible: shown)
+    }
+
+    func fullscreenApplicationPID(on identifier: String, selected spaceID: UInt64) -> pid_t? {
+        guard let display = displayRecord(on: identifier),
+              let current = display["Current Space"] as? [String: Any],
+              (current["id64"] as? NSNumber)?.uint64Value == spaceID,
+              (current["type"] as? NSNumber)?.intValue == Self.fullscreenSpaceType,
+              let spaces = display["Spaces"] as? [[String: Any]],
+              let space = spaces.first(where: { ($0["id64"] as? NSNumber)?.uint64Value == spaceID }) else { return nil }
+        return Self.fullscreenApplicationPID(in: space)
+    }
+
+    private static func fullscreenApplicationPID(in space: [String: Any]) -> pid_t? {
+        guard (space["type"] as? NSNumber)?.intValue == fullscreenSpaceType,
+              let pid = (space["pid"] as? NSNumber)?.int32Value, pid > 0,
+              let layout = space["TileLayoutManager"] as? [String: Any],
+              let tiles = layout["TileSpaces"] as? [Any], tiles.count == 1 else { return nil }
+        return pid
     }
 
     static func workspaceDisplay(in displays: ArraySlice<CGDirectDisplayID>,
@@ -123,11 +175,13 @@ final class SpaceInventory {
         guard ids.count == spaces.count, Set(ids).count == ids.count,
               let index = ids.firstIndex(of: current.uint64Value) else { return nil }
         let refreshRate = CGDisplayCopyDisplayMode(display)?.refreshRate ?? 0
-        let ordinarySpaces = Set(zip(spaces, ids).compactMap { space, id in
-            (space["type"] as? NSNumber)?.intValue == 0 ? id : nil
+        let supportedSpaces = Set(zip(spaces, ids).compactMap { space, id in
+            let isDesktop = (space["type"] as? NSNumber)?.intValue == 0
+            return isDesktop || Self.fullscreenApplicationPID(in: space) != nil ? id : nil
         })
-        let workspace = (record["Display Identifier"] as? String).map {
-            WorkspaceDisplay(identifier: $0, ordinarySpaces: ordinarySpaces, displayID: display)
+        let workspace = (record["Display Identifier"] as? String).flatMap { identifier -> WorkspaceDisplay? in
+            guard canCheckVisibility else { return nil }
+            return WorkspaceDisplay(identifier: identifier, supportedSpaces: supportedSpaces, displayID: display)
         }
         return DesktopLayout(bounds: CGDisplayBounds(display), index: index,
                              spaceIDs: ids, refreshRate: refreshRate, workspace: workspace)

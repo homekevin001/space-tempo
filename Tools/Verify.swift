@@ -203,9 +203,10 @@ struct Verify {
         var completed = 0
         var confirmedSelections: [UInt64] = []
         var selectionObserver: (() -> Void)?
+        var snapshots: [String: WorkspaceVisibility] = [:]
         let animator = WorkspaceAnimator(
             currentSpace: { $0 == otherRoute.display ? otherCurrent : current },
-            settledVisibility: { _ in nil },
+            settledVisibility: { snapshots[$0] },
             positionSpace: { space, offset in
                 operations.append(.position(space, offset))
                 return true
@@ -278,13 +279,18 @@ struct Verify {
         require(completed == 3 && !animator.drag(otherRoute, to: 0.3) && !animator.drag(route, to: 0.3),
                 "both displays stay native when both selections are unconfirmed")
 
-        current = route.destination
+        current = 3
         _ = animator.activeSpaceDidChange()
+        require(!animator.canStageMotion(on: route.display), "a pending external transition stays native")
+        current = route.destination
+        snapshots[route.display] = WorkspaceVisibility(current: route.destination, visible: [1, 2])
         let reverse = WorkspaceRoute(display: "Main", origin: 2, destination: 1, width: -100)
-        require(animator.drag(reverse, to: 0.3), "a confirmed desktop change allows shared motion again")
+        require(animator.drag(reverse, to: 0.3),
+                "a late selection permits a reverse swipe even when the change notification was missed")
         animator.reset()
         require(!animator.drag(otherRoute, to: 0.3), "one display's confirmation does not clear the other")
         otherCurrent = otherRoute.destination
+        snapshots[otherRoute.display] = WorkspaceVisibility(current: otherCurrent, visible: [10, 11])
         _ = animator.activeSpaceDidChange()
         let otherReverse = WorkspaceRoute(display: "Other", origin: 11, destination: 10, width: -100)
         require(animator.drag(otherReverse, to: 0.3), "the second display can animate after its own confirmation")
@@ -532,6 +538,31 @@ struct Verify {
         animator.checkVisibility()
         animator.checkVisibility()
         require(visible == [2], "a very late selection still leaves one visible desktop")
+        animator.checkVisibility()
+
+        require(animator.drag(reverse, to: 0.4), "start a selection whose notification is lost")
+        animator.settle(speed: 3, committing: true, pacing: pacing, accelerateReturn: true)
+        _ = animator.prepareForInput()
+        animator.reset()
+        animator.checkVisibility()
+        animator.checkVisibility()
+        require(visible == [2], "the rejected destination was hidden")
+        current = 1
+        require(animator.drag(route, to: 0.1) && visible == [1, 2] && offsets[1] == -10 && offsets[2] == 90,
+                "a late destination must cover the display before a reverse swipe moves the old desktop")
+        animator.reset()
+        animator.checkVisibility()
+        require(animator.drag(route, to: 0.4), "start a forward sequence before a missed acknowledgement")
+        animator.settle(speed: 3, committing: true, pacing: pacing, accelerateReturn: true)
+        _ = animator.prepareForInput()
+        animator.reset()
+        animator.checkVisibility()
+        animator.checkVisibility()
+        current = 2
+        let nextRoute = WorkspaceRoute(display: "Main", origin: 2, destination: 3, width: 100)
+        require(animator.drag(nextRoute, to: 0.1) && offsets[1] == -100 && offsets[2] == -10 && offsets[3] == 90,
+                "a forward gesture after a late selection keeps the previous desktop offscreen")
+        animator.reset()
         animator.stopCheckingVisibility()
         visible.insert(1)
         _ = animator.activeSpaceDidChange()

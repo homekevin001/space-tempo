@@ -2,6 +2,10 @@ import CoreGraphics
 import Foundation
 
 struct DockSwipe {
+    // Mark frames posted by Space Tempo so they can pass through the tap
+    // without being mistaken for a new physical gesture.
+    static let forwardedEvent: Int64 = 0x5350_4143_4554_454d
+
     let event: CGEvent
     let phase: SwipePhase
 
@@ -20,10 +24,9 @@ struct DockSwipe {
 
     var progress: Double { doubleField(event, 124) }
     var velocity: Double { doubleField(event, 129) }
-
-    func closeWithoutMotion() {
-        // Complete the input sequence without giving Dock an independent desktop animation.
-        event.setIntegerValueField(CGEventField(rawValue: 123)!, value: 0)
+    var age: TimeInterval {
+        let now = DispatchTime.now().uptimeNanoseconds
+        return event.timestamp > 0 && event.timestamp < now ? Double(now - event.timestamp) * 1e-9 : 0
     }
 
     func payload() -> SwipePayload? {
@@ -211,7 +214,7 @@ struct DockFrame {
     let event: CGEvent
     let companion: CGEvent
 
-    init?(phase: SwipePhase, progress: Double, delta: Double, velocity: Double = 0, at location: CGPoint, natural: Bool) {
+    init?(phase: SwipePhase, progress: Double, delta: Double, velocity: Double = 0, at location: CGPoint, natural: Bool, sender: UInt64 = 0) {
         guard progress.isFinite, velocity.isFinite, delta.isFinite, abs(delta) < 32768, abs(progress) < 32768, abs(velocity) < 32768,
               let event = CGEvent(source: nil), let companion = CGEvent(source: nil) else { return nil }
         let tick = mach_absolute_time()
@@ -226,6 +229,7 @@ struct DockFrame {
         integer(123, 1)
         integer(132, value)
         integer(134, value)
+        integer(CGEventField.eventSourceUserData.rawValue, DockSwipe.forwardedEvent)
         real(138, 3)
         real(169, Double(tick))
         real(124, progress)
@@ -246,7 +250,7 @@ struct DockFrame {
         func fixed(_ x: Double) -> Int32 { Int32(((natural ? -x : x) * 65_536).rounded()) }
         bytes.append(contentsOf: [0, terminal ? 96 : 68, 0x10, 0x6d])
         put(tick)
-        put(UInt64(0))
+        put(sender)
         put(UInt64(0))
         put(UInt32(terminal ? 2 : 1))
         put(UInt32(40))
@@ -269,6 +273,7 @@ struct DockFrame {
             put(UInt32(0))
         }
         guard let compiled = CGEvent(withDataAllocator: nil, data: bytes as CFData) else { return nil }
+        compiled.setIntegerValueField(.eventSourceUserData, value: DockSwipe.forwardedEvent)
         self.event = compiled
     }
 

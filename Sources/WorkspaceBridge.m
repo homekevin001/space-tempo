@@ -1,5 +1,7 @@
 #import "WorkspaceBridge.h"
+#import <Foundation/Foundation.h>
 #import <dlfcn.h>
+#import <math.h>
 
 static uint32_t (*mainConnection)(void);
 static bool (*shortcutEnabled)(int);
@@ -25,4 +27,25 @@ int tempoSpaceShortcutDirection(CGEventRef event) {
     if (shortcutEnabled(moveLeft) && matchesShortcut(connection, event, moveLeft)) return -1;
     if (shortcutEnabled(moveRight) && matchesShortcut(connection, event, moveRight)) return 1;
     return 0;
+}
+
+@protocol TempoTransformQuery
+- (instancetype)initWithSpaceID:(uint64_t)space;
+- (id)performWithWMBridgeDelegate;
+- (CGAffineTransform)affineTransform;
+@end
+
+// An optional, read-only position sample. Older systems can lack this operation.
+double tempoSpaceTranslation(uint64_t space) {
+    @autoreleasepool {
+        Class queryClass = NSClassFromString(@"SLSBridgedSpaceGetTransformOperation");
+        if (![queryClass instancesRespondToSelector:@selector(initWithSpaceID:)] ||
+            ![queryClass instancesRespondToSelector:@selector(performWithWMBridgeDelegate)]) return NAN;
+        id<TempoTransformQuery> query = [(id<TempoTransformQuery>)[queryClass alloc] initWithSpaceID:space];
+        id result = [query performWithWMBridgeDelegate];
+        NSMethodSignature *signature = [result methodSignatureForSelector:@selector(affineTransform)];
+        if (!signature || strcmp(signature.methodReturnType, @encode(CGAffineTransform)) != 0) return NAN;
+        CGAffineTransform t = [(id<TempoTransformQuery>)result affineTransform];
+        return t.a == 1 && t.d == 1 && t.b == 0 && t.c == 0 && t.ty == 0 ? t.tx : NAN;
+    }
 }

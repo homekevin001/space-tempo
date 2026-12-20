@@ -3,3 +3,4 @@
 
 bool tempoCanMatchSpaceShortcuts(void);
 int tempoSpaceShortcutDirection(CGEventRef event);
+double tempoSpaceTranslation(uint64_t space);

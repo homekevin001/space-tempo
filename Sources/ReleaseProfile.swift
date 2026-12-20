@@ -54,29 +54,6 @@ struct TempoSelection: Codable, Equatable {
     var custom = false
     var hasCustomProfile = false
 
-    func velocity(progress: Double, original: Double, refreshRate: Double) -> Double? {
-        let distance = abs(progress)
-        let natural = abs(original)
-        guard level > 0, (0.12..<1).contains(distance), (0.08..<ReleaseProfile.maximumSpeed).contains(natural),
-              progress * original > 0, distance >= 0.33 || distance + 0.036 * natural >= 0.35
-        else { return nil }
-
-        let reference = min(ReleaseProfile.maximumSpeed,
-                            ReleaseCalibration.velocity(matching: natural, progress: distance, refreshRate: refreshRate))
-        let speed: Double
-        if level <= Self.standard {
-            let fraction = level / Self.standard
-            speed = natural + (reference - natural) * fraction * (2 - fraction)
-        } else {
-            let fraction = (level - Self.standard) / (1 - Self.standard)
-            let fastest = max(reference, 50)
-            speed = reference + (fastest - reference) * fraction * fraction * fraction
-        }
-        // Leave tentative swipes alone if matching a lower refresh rate would reduce their momentum.
-        guard abs(speed - natural) > 1 / 65_536, speed > natural || distance >= 0.34 else { return nil }
-        return original > 0 ? speed : -speed
-    }
-
     func profile(for phase: SwipePhase) -> ReleaseProfile {
         let returning = phase == .cancelled
         let center = returning ? ReleaseProfile.standardReturn : .standard
@@ -152,12 +129,5 @@ struct SwipeSettings: Codable, Equatable {
         guard phase == .ended || (phase == .cancelled && accelerateCancel) else { return nil }
         if let tempo, !usesLegacyProfile { return tempo.profile(for: phase) }
         return phase == .ended ? finish : cancel
-    }
-
-    func releaseVelocity(phase: SwipePhase, progress: Double, original: Double, refreshRate: Double) -> Double? {
-        if phase == .ended, let tempo, !usesLegacyProfile {
-            return tempo.velocity(progress: progress, original: original, refreshRate: refreshRate)
-        }
-        return profile(for: phase)?.velocity(phase: phase, progress: progress, original: original)
     }
 }

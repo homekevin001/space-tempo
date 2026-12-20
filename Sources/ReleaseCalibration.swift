@@ -3,17 +3,6 @@ import Foundation
 enum ReleaseCalibration {
     static let referenceRate = 60.0
 
-    static func velocity(matching referenceSpeed: Double, progress: Double, refreshRate: Double) -> Double {
-        // Fit the native Dock settling time to the fixed 60 Hz samples at several release positions.
-        let rate = normalizedRate(refreshRate)
-        if rate > referenceRate {
-            let boost = max(0, 31.9 - 32 * progress - 0.44 * (referenceSpeed - 6))
-            return referenceSpeed + boost * (rate - referenceRate) / (120 - referenceRate)
-        }
-        let scale = min(1, 0.54 + 0.60 * (max(0.34, progress) - 0.34) + 0.038 * max(0, referenceSpeed - 6))
-        return referenceSpeed * (1 - (1 - scale) * (referenceRate - rate) / (referenceRate - 48))
-    }
-
     static func previewDuration(speed: Double, refreshRate: Double) -> Double {
         // Displayed preview samples use a release at 45% of the swipe.
         let rate = normalizedRate(refreshRate)

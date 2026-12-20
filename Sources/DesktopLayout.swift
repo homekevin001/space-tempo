@@ -4,7 +4,7 @@ import CoreGraphics
 
 struct DesktopLayout {
     let bounds: CGRect
-    let index: Int
+    var index: Int
     let spaceIDs: [UInt64]
     let refreshRate: Double
     var displayID: CGDirectDisplayID = kCGNullDirectDisplay
@@ -23,6 +23,20 @@ struct DesktopLayout {
         guard progress.isFinite, progress != 0 else { return nil }
         let neighbor = index + (progress > 0 ? 1 : -1)
         return spaceIDs.indices.contains(neighbor) ? spaceIDs[neighbor] : nil
+    }
+
+    func matches(_ other: Self) -> Bool {
+        displayID == other.displayID && spaceIDs == other.spaceIDs
+    }
+
+    func remainingDistance(to index: Int, translation: (UInt64) -> Double) -> Double? {
+        guard count > 1, spaceIDs.indices.contains(index), bounds.width > 0 else { return nil }
+        let neighbor = index == 0 ? 1 : index - 1
+        let offset = translation(spaceIDs[index])
+        guard offset.isFinite else { return nil }
+        let pitch = (translation(spaceIDs[neighbor]) - offset) / Double(index - neighbor)
+        guard (bounds.width...bounds.width * 1.2).contains(pitch) else { return nil }
+        return -offset / pitch * progressPerSpace
     }
 }
 
@@ -55,6 +69,13 @@ final class DesktopLayoutReader {
     func layout(at point: CGPoint) -> DesktopLayout? {
         let matches = layouts.filter { $0.bounds.contains(point) }
         return matches.count == 1 ? matches.first : nil
+    }
+
+    // The Space selection notification can follow the next gesture's begin.
+    func landed(on index: Int, in layout: DesktopLayout) {
+        guard let i = layouts.firstIndex(where: { $0.matches(layout) }),
+              layout.spaceIDs.indices.contains(index) else { return }
+        layouts[i].index = index
     }
 }
 

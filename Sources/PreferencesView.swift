@@ -229,8 +229,8 @@ struct PreferencesView: View {
             let rate = display.flatMap { CGDisplayCopyDisplayMode($0)?.refreshRate } ?? ReleaseCalibration.referenceRate
             let phase: SwipePhase = returning ? .cancelled : .ended
             let nativeSpeed = returning ? -speed : speed
-            let adjusted = settings.releaseVelocity(phase: phase, progress: progress,
-                                                    original: nativeSpeed, refreshRate: rate) ?? nativeSpeed
+            let adjusted = settings.profile(for: phase)?.velocity(phase: phase, progress: progress,
+                                                                  original: nativeSpeed) ?? nativeSpeed
             scale = ReleaseCalibration.previewDuration(speed: abs(adjusted), refreshRate: rate) / motion.duration
         }
         let timing = settings.activeTimings.timing(forReturning: returning)
